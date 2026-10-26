@@ -1,0 +1,19 @@
+{
+  "status": "finished",
+  "selected_alpha": 8,
+  "wall_seconds": 417.24825879198033,
+  "solver_seconds": 416.3414349569939,
+  "data_generation_seconds": 0.3172389160608873,
+  "trajectory_counts": {
+    "calibration": {
+      "completed": 28,
+      "nonfinite": 0,
+      "failed": 0
+    },
+    "evaluation": {
+      "completed": 36,
+      "nonfinite": 0,
+      "failed": 0
+    }
+  }
+}

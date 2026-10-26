@@ -1,0 +1,36 @@
+regime: fat
+n: 1024
+m: 128
+k: 4
+L: 64
+sigma_z2: 16
+x_min: 0.5
+x_max: 1.5
+seed: 20261026
+paper_method: alg2
+
+# In s-space: a=x_min**2, b=x_max**2; midpoint=(a+b)/2.
+initializations: [lower, upper, midpoint, nonconstant]
+nonconstant_initialization:
+  distribution: uniform_squared_level_per_block
+  child_stream_index: 4
+
+calibration:
+  repeat_index: 0
+  method: pgd
+  updates: 50
+  alpha_candidates: [0.5, 1, 2, 4, 8, 16, 32]
+  selection:
+    last_recorded_states: 10
+    score: mean_likelihood_over_last_states_then_initializations
+    exclude_candidate_if_any_trajectory_nonfinite: true
+    exact_tie_break: smaller_alpha
+    use_true_reconstruction_error: false
+
+evaluation:
+  repeat_indices: [1, 2, 3]
+  updates: 100
+  methods: [alg2, pgd, pgd_g]
+
+# pgd and pgd_g share the same selected scalar step.
+baseline_step_policy: fixed_across_iterations_initializations_and_evaluation_repeats

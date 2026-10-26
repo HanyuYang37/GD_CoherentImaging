@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Keep raw pilot arrays local; retain JSON, CSV, and figure outputs in Git.
+/results/pilot/**/*.npz

@@ -1,0 +1,52 @@
+"""Real Gaussian coherent-imaging data from the paper's observation model."""
+
+import numpy as np
+
+
+def sample_signal(x_min, x_max, n, k, rng):
+    """Return float64 x_star (n,) with k uniform-amplitude contiguous blocks.
+
+    Assume integer 1 <= k <= n and finite bounds 0 < x_min <= x_max.
+    """
+    amplitudes = rng.uniform(x_min, x_max, size=k)
+    x_star = np.empty(n, dtype=np.float64)
+    # array_split gives the first n % k blocks one extra coordinate.
+    for block, amplitude in zip(np.array_split(np.arange(n), k), amplitudes):
+        x_star[block] = amplitude
+    return x_star
+
+
+def generate_observations(
+    x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng
+):
+    """Return float64 A (L,m,n), y (L,m) for a supplied truth x_star (n,).
+
+    Assume positive integer m, L, a finite positive truth of shape (n,),
+    and finite sigma_z2 > 0. Pass three independent NumPy generators.
+    """
+    x_star = np.asarray(x_star, dtype=np.float64)
+    n = x_star.size
+    A = sensing_rng.standard_normal((L, m, n), dtype=np.float64)
+    w = speckle_rng.standard_normal((L, n), dtype=np.float64)
+    z = np.sqrt(sigma_z2) * noise_rng.standard_normal((L, m), dtype=np.float64)
+    y = np.empty((L, m), dtype=np.float64)
+    for ell in range(L):
+        y[ell] = A[ell] @ (x_star * w[ell]) + z[ell]
+    return A, y
+
+
+def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0):
+    """Return float64 x_star (n,), A (L,m,n), y (L,m) for one repeat.
+
+    seed and repeat_index are nonnegative integers. Four separate streams
+    sample the signal, sensing, speckle, and additive noise in that order.
+    """
+    streams = np.random.SeedSequence([seed, repeat_index]).spawn(4)
+    signal_rng, sensing_rng, speckle_rng, noise_rng = (
+        np.random.default_rng(stream) for stream in streams
+    )
+    x_star = sample_signal(x_min, x_max, n, k, signal_rng)
+    A, y = generate_observations(
+        x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng
+    )
+    return x_star, A, y
