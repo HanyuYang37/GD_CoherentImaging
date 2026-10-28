@@ -2,15 +2,20 @@
 
 import numpy as np
 
-from sim.likelihood import loss_and_grad
+from sim.likelihood import loss_and_grad, tall_loss_and_grad
 from sim.projections import project_euclidean, project_g
 
 
-def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None):
+def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None,
+            *, prepared_tall=None):
     """Run T updates from feasible s0 (n,) with fixed A (L,m,n), y (L,m).
 
     Assume valid model parameters and integer T >= 0. Baselines pgd and
     pgd_g require fixed alpha > 0; alg1 and alg2 ignore alpha.
+    Optional prepared_tall is the tuple from prepare_tall_likelihood for
+    these same A, y, sigma_z2. Prepare it once outside all trajectory calls
+    and pass it to tall alg1/pgd; omitted means the original full likelihood.
+    No QR is computed here. Fat methods retain the original likelihood.
     Return float64 histories: s (T+1,n), loss and pg_residual (T+1,).
     """
     if method not in ("alg1", "alg2", "pgd", "pgd_g"):
@@ -21,12 +26,17 @@ def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None):
     s = np.array(s0, dtype=np.float64, copy=True)
     n = s.size
     m = A.shape[1]
+    if prepared_tall is not None and (m < n or method not in ("alg1", "pgd")):
+        raise ValueError("prepared_tall requires m >= n and method alg1 or pgd")
     s_history = np.empty((T + 1, n), dtype=np.float64)
     loss_history = np.empty(T + 1, dtype=np.float64)
     residual_history = np.empty(T + 1, dtype=np.float64)
 
     for t in range(T + 1):
-        loss, gradient = loss_and_grad(s, A, y, sigma_z2)
+        if prepared_tall is None:
+            loss, gradient = loss_and_grad(s, A, y, sigma_z2)
+        else:
+            loss, gradient = tall_loss_and_grad(s, prepared_tall)
         s_history[t] = s
         loss_history[t] = loss
         reference = project_euclidean(s - gradient, k, x_min, x_max)
