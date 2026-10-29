@@ -37,13 +37,18 @@ from sim.solvers import run_pgd
 
 
 CONFIGS = {
-    "tall": dict(n=1024, m=4096, seed=2026102801, methods=[("alg1", None), ("pgd", 0.125)]),
-    "fat": dict(n=4096, m=1024, seed=2026102802,
+    "tall": dict(n=480, m=1920, seed=2026102801, methods=[("alg1", None), ("pgd", 0.125)]),
+    "fat": dict(n=480, m=120, seed=2026102802,
                 methods=[("alg2", None), ("pgd", 4.0), ("pgd_g", 4.0)]),
 }
-SHARED = dict(k=64, L=16, x_min=0.5, x_max=1.5, sigma_z2=16.0, repeat_index=0)
+SHARED = dict(k=24, L=32, x_min=0.5, x_max=1.5, sigma_z2=16.0, repeat_index=0)
+FLOAT64_BYTES = np.dtype(np.float64).itemsize
 MIB = 2**20
 REFERENCE = Path("results/benchmark_figure1")
+
+
+def configuration(regime):
+    return {**SHARED, **{key: value for key, value in CONFIGS[regime].items() if key != "methods"}}
 
 
 def command(args):
@@ -124,11 +129,12 @@ def environment():
 
 def memory_estimate(config, reduced_tall=False):
     n, m, L = (config[key] for key in ("n", "m", "L"))
-    sensing, square, rectangular = 8 * L * m * n, 8 * m * m, 8 * m * n
+    sensing = FLOAT64_BYTES * L * m * n
+    square, rectangular = FLOAT64_BYTES * m * m, FLOAT64_BYTES * m * n
     if reduced_tall:
         return dict(sensing_bytes=sensing, sensing_MiB=sensing / MIB,
-                    expected_prepared_bytes=8 * (L * n + L * n * n + 1),
-                    one_reduced_covariance_bytes=8 * n * n,
+                    expected_prepared_bytes=FLOAT64_BYTES * (L * n + L * n * n + 1),
+                    one_reduced_covariance_bytes=FLOAT64_BYTES * n * n,
                     note="A/y retained throughout; QR/LAPACK workspaces and allocator retention "
                          "not estimated. Measured worker peak includes preparation and solves.")
     # Tall: noise, old covariance/cholesky/B, and new product plus sum.
@@ -143,10 +149,10 @@ def memory_estimate(config, reduced_tall=False):
                      "Looks are processed sequentially; temporary cost is not multiplied by L.")
 
 
-def write_trace(path, trace, truth, method, alpha, regime):
+def write_trace(path, trace, truth, method, alpha, regime, config):
     """Measure the current NPZ+CSV representation, without invoking run_pilot."""
     start = perf_counter()
-    metrics = trajectory_metrics(trace, truth, 0.25, 2.25)
+    metrics = trajectory_metrics(trace, truth, config["x_min"]**2, config["x_max"]**2)
     np.savez_compressed(path / f"{regime}_{method}.npz", s=trace["s"])
     # CSVs are sizing probes only; metrics are retained in the compact JSON.
     with tempfile.TemporaryDirectory(dir=path) as tmp:
@@ -185,7 +191,11 @@ def write_trace(path, trace, truth, method, alpha, regime):
 def worker(regime, output, max_evaluation_seconds, reduced_tall=False):
     assert not reduced_tall or regime == "tall"
     specific = CONFIGS[regime]
-    config = {**SHARED, **{k: v for k, v in specific.items() if k != "methods"}}
+    config = configuration(regime)
+    n, m, L, k = (config[key] for key in ("n", "m", "L", "k"))
+    assert n % k == 0, "Benchmark requires equal contiguous blocks"
+    x_min, x_max = config["x_min"], config["x_max"]
+    lower, upper = x_min**2, x_max**2
     report = dict(configuration=config, memory_estimate=memory_estimate(config, reduced_tall), methods={},
                   measurement_origin="Newly measured in this invocation", worker_pid=os.getpid(),
                   preprocessing_seconds=0.0,
@@ -199,22 +209,23 @@ def worker(regime, output, max_evaluation_seconds, reduced_tall=False):
     start = perf_counter()
     x_star, A, y = generate_dataset(**config)
     report["data_generation_seconds"] = perf_counter() - start
-    s0 = np.full(config["n"], 1.25, dtype=np.float64)
-    for value, shape in ((x_star, (config["n"],)), (A, (16, config["m"], config["n"])),
-                         (y, (16, config["m"])), (s0, (config["n"],))):
+    s0 = np.full(n, (lower + upper) / 2, dtype=np.float64)
+    for value, shape in ((x_star, (n,)), (A, (L, m, n)), (y, (L, m)), (s0, (n,))):
         assert value.shape == shape and value.dtype == np.float64
         # Check one look at a time to avoid a full sensing-sized Boolean array.
         assert all(np.isfinite(part).all() for part in value)
         value.flags.writeable = False
-    assert A.nbytes == 512 * MIB
-    assert np.all((x_star >= 0.5) & (x_star <= 1.5))
-    assert np.all(x_star.reshape(64, -1) == x_star.reshape(64, -1)[:, :1])
+    assert A.nbytes == report["memory_estimate"]["sensing_bytes"]
+    assert np.all((x_star >= x_min) & (x_star <= x_max))
+    blocks = x_star.reshape(k, n // k)
+    assert np.all(blocks == blocks[:, :1])
     report["array_payload_bytes"] = {"x_star": x_star.nbytes, "A": A.nbytes,
                                      "y": y.nbytes, "s0": s0.nbytes}
     report["signal_energy"] = float(x_star @ x_star)
     report["peak_rss_after_data_bytes"] = peak_bytes()
     start = perf_counter()
-    starts = make_initializations({**config, "nonconstant_initialization": {"child_stream_index": 4}}, 0)
+    starts = make_initializations({**config, "nonconstant_initialization": {"child_stream_index": 4}},
+                                 config["repeat_index"])
     report["four_start_construction_seconds"] = perf_counter() - start
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         start = perf_counter()
@@ -233,15 +244,16 @@ def worker(regime, output, max_evaluation_seconds, reduced_tall=False):
             report["preprocessing_seconds"] = perf_counter() - start
         assert qr.call_count == config["L"]
         u, B, constant = prepared
-        assert u.shape == (16, config["n"]) and B.shape == (16, config["n"], config["n"])
+        assert u.shape == (L, n) and B.shape == (L, n, n)
         for value in (u, B):
             assert value.dtype == np.float64 and np.isfinite(value).all()
             value.flags.writeable = False
         assert np.isfinite(constant) and np.asarray(constant).dtype == np.float64
-        report["preprocessing_note"] = "One preparation call / 16 thin QR factorizations; shared read-only cache for both methods."
+        report["preprocessing_note"] = f"One preparation call / {L} thin QR factorizations; shared read-only cache for both methods."
         report["preparation_calls"] = 1
         report["preparation_qr_calls"] = qr.call_count
         report["prepared_payload_bytes"] = dict(u=u.nbytes, B=B.nbytes, constant=np.asarray(constant).nbytes)
+        assert sum(report["prepared_payload_bytes"].values()) == report["memory_estimate"]["expected_prepared_bytes"]
         report["prepared_shapes"] = dict(u=list(u.shape), B=list(B.shape), constant=[])
         report["peak_rss_after_preparation_bytes"] = peak_bytes()
         print(f"{regime}: reduced preparation {report['preprocessing_seconds']:.3f}s", flush=True)
@@ -287,17 +299,17 @@ def worker(regime, output, max_evaluation_seconds, reduced_tall=False):
                 guards.enter_context(patch("sim.solvers.loss_and_grad", side_effect=AssertionError("Full covariance in reduced solver")))
                 guards.enter_context(patch("numpy.linalg.qr", side_effect=AssertionError("QR inside solver")))
             start = perf_counter()
-            trace = run_pgd(s0, A, y, config["sigma_z2"], 64, 0.5, 1.5,
+            trace = run_pgd(s0, A, y, config["sigma_z2"], k, x_min, x_max,
                             T=3, method=method, alpha=alpha, prepared_tall=prepared)
             elapsed = perf_counter() - start
         assert len(evaluations) == 4
-        for name, shape in (("s", (4, config["n"])), ("loss", (4,)), ("pg_residual", (4,))):
+        for name, shape in (("s", (4, n)), ("loss", (4,)), ("pg_residual", (4,))):
             assert trace[name].shape == shape and trace[name].dtype == np.float64
             assert np.isfinite(trace[name]).all()
         assert np.array_equal(trace["s"][0], s0)
-        blocks = trace["s"].reshape(4, 64, -1)
+        blocks = trace["s"].reshape(4, k, n // k)
         assert np.all(blocks == blocks[:, :, :1])
-        assert np.all((trace["s"] >= 0.25) & (trace["s"] <= 2.25))
+        assert np.all((trace["s"] >= lower) & (trace["s"] <= upper))
         if first_loss is None:
             first_loss = trace["loss"][0]
         assert trace["loss"][0] == first_loss
@@ -308,10 +320,10 @@ def worker(regime, output, max_evaluation_seconds, reduced_tall=False):
         for state, (_, gradient) in zip(trace["s"], evaluated):
             assert gradient.shape == s0.shape and gradient.dtype == np.float64
             assert np.isfinite(gradient).all()
-            projected = project_euclidean(state - gradient, 64, 0.5, 1.5)
-            residuals.append(np.linalg.norm(state - projected) / np.sqrt(config["n"]))
+            projected = project_euclidean(state - gradient, k, x_min, x_max)
+            residuals.append(np.linalg.norm(state - projected) / np.sqrt(n))
         np.testing.assert_allclose(trace["pg_residual"], residuals, rtol=0, atol=1e-14)
-        writing = write_trace(output, trace, x_star, method, alpha, regime)
+        writing = write_trace(output, trace, x_star, method, alpha, regime, config)
         report["methods"][method] = dict(alpha=alpha, alpha_role="timing placeholder only" if alpha else None,
             updates=3, recorded_states=4, likelihood_gradient_evaluations=4,
             solver_seconds=elapsed, seconds_per_recorded_state=elapsed / 4,
@@ -382,8 +394,8 @@ def forecast(report, regime):
     result = dict(calibration=calibration, evaluation=evaluation,
                   total_seconds=calibration["total_seconds"] + evaluation["total_seconds"],
                   disk=dict(compressed_short_trace_extrapolation_bytes=disk,
-                            uncompressed_state_payload_bytes=1600 * 101 * n * 8,
-                            uncompressed_dataset_payload_bytes=110 * 5 * n * 8,
+                            uncompressed_state_payload_bytes=1600 * 101 * n * FLOAT64_BYTES,
+                            uncompressed_dataset_payload_bytes=110 * 5 * n * FLOAT64_BYTES,
                             note="Current scheme stores s histories, metric CSVs, truth and four starts; "
                                  "A/y not saved. Short-trace ZIP/CSV headers are overcounted; "
                                  "compression changes with trajectory. Settings negligible."))
@@ -392,7 +404,7 @@ def forecast(report, regime):
         sizes = methods["pgd_g"]["output"]["sizes"]
         result["optional_fat_pgd_g"]["disk_estimate_bytes"] = 400 * (
             101 / 4 * (sizes["trace_npz_bytes"] + sizes["iterations_csv_bytes"]) + sizes["summary_csv_bytes"])
-        result["optional_fat_pgd_g"]["uncompressed_state_payload_bytes"] = 400 * 101 * n * 8
+        result["optional_fat_pgd_g"]["uncompressed_state_payload_bytes"] = 400 * 101 * n * FLOAT64_BYTES
     return result
 
 
@@ -453,17 +465,24 @@ def main():
     historical = json.loads((REFERENCE / "summary.json").read_text()) if args.reduced_tall else None
     before = preservation_hashes(args.reduced_tall)
     args.output.mkdir(parents=True, exist_ok=False)
+    configurations = {regime: configuration(regime) for regime in CONFIGS}
     summary = dict(started_at_utc=datetime.now(timezone.utc).isoformat(),
                    command=[sys.executable, "-m", "sim.benchmark_figure1", *sys.argv[1:]],
                    git_before=command(["git", "status", "--porcelain=v1", "--untracked-files=all"]),
                    git_head=command(["git", "rev-parse", "HEAD"]), environment=environment(),
                    regimes={}, forecasts={},
                    protocol=dict(updates=3, states=4, warmups_per_configuration=1,
-                       L=16, fallback_used=False, initialization="s0[j] = 1.25",
+                       L=SHARED["L"], k=SHARED["k"], dtype="float64", fallback_used=False,
+                       configurations=configurations,
+                       block_sizes={regime: config["n"] // config["k"]
+                                    for regime, config in configurations.items()},
+                       initialization=f"s0[j] = {(SHARED['x_min']**2 + SHARED['x_max']**2) / 2:g}",
                        model="Independent uniform amplitude blocks; variable energy; unscaled real Gaussian A; independent looks; fixed observations",
-                       random_streams="SeedSequence([seed,0]).spawn(4): signal, sensing, speckle, noise",
+                       random_streams=f"SeedSequence([seed,{SHARED['repeat_index']}]).spawn(4): signal, sensing, speckle, noise",
                        selection="OPEN: benchmark alphas are timing placeholders. No automatic selection or grids run.",
                        future_grids={"tall": "np.geomspace(0.0625, 4.0, 20)", "fat": "np.geomspace(0.5, 32.0, 20)"},
+                       forecast_workload=dict(calibration_datasets=10, alphas=20, starts=4,
+                                              updates=100, evaluation_datasets=100),
                        future_diagnostics=["likelihood", "amplitude MSE", "projected-gradient residual", "iterate change"],
                        likelihood=("Newly measured exact reduced tall and full-covariance fat" if args.fresh_both
                                    else "Prepared exact tall reduction; fat timings reused from historical full-covariance benchmark"
