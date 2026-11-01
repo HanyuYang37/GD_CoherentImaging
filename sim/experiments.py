@@ -161,8 +161,57 @@ def dataset_settings(config, run_id, phase, index, repeat, alpha, calibration_ru
     )
 
 
-def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_run=None, include_pgd_g=False):
-    """Generate one dataset, prepare once, and record each assigned trajectory."""
+def resume_trajectories(output, expected, updates):
+    """Retain completed CSV records, removing only unfinished trajectory records."""
+    tables = {}
+    for name in ("trajectories", "iterations"):
+        path = output / f"{name}.csv"
+        if path.exists():
+            with path.open(newline="") as handle:
+                lines = handle.readlines()
+            if lines and not lines[-1].endswith("\n"):
+                lines.pop()  # Discard a row cut off by process termination.
+            tables[name] = list(csv.DictReader(lines))
+        else:
+            tables[name] = []
+
+    completed = {}
+    for row in tables["trajectories"]:
+        # A timeout can leave a partly written final row.
+        if None in row.values() or row["status"] != "completed":
+            continue
+        key = row["trajectory"]
+        if key not in expected or key in completed:
+            raise ValueError(f"Duplicate or unexpected completed trajectory: {key}")
+        if int(row["recorded_states"]) != updates + 1 or not (output / row["trace_file"]).is_file():
+            raise ValueError(f"Incomplete saved trajectory: {key}")
+        completed[key] = row
+    iterations = [row for row in tables["iterations"] if row["trajectory"] in completed]
+    recorded = {key: [] for key in completed}
+    for row in iterations:
+        if None in row.values():
+            raise ValueError(f"Incomplete metrics for completed trajectory: {row['trajectory']}")
+        recorded[row["trajectory"]].append(int(row["iteration"]))
+    for key, indices in recorded.items():
+        if sorted(indices) != list(range(updates + 1)):
+            raise ValueError(f"Missing or duplicate iterations for completed trajectory: {key}")
+
+    if set(completed) != expected:
+        # Replace each CSV atomically before appending new work; completed NPZs stay untouched.
+        for name, fields, rows in (("trajectories", SUMMARY_FIELDS, completed.values()),
+                                   ("iterations", IDENTIFIERS + ["iteration"] + METRICS, iterations)):
+            temporary = output / f"{name}.csv.tmp"
+            with temporary.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            temporary.replace(output / f"{name}.csv")
+    return set(completed)
+
+
+def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_run=None,
+                include_pgd_g=False, resume=False):
+    """Generate one dataset, prepare once, and record its unfinished trajectories."""
     # Identify the dataset and the manually specified workload before creating output.
     pairs = trajectory_pairs(config, phase, alpha, include_pgd_g)
     repeats = config[phase]["repeat_indices"]
@@ -173,21 +222,40 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         if not calibration_run:
             raise ValueError("Evaluation requires --calibration-run")
     output = phase_path(root, run_id, phase, config["regime"]) / f"dataset_{index:03d}"
-    output.mkdir(parents=True, exist_ok=False)
-    (output / "datasets").mkdir()
-    (output / "trajectories").mkdir()
-    outcome = dict(status="running", completed=0, expected=len(pairs) * len(config["initializations"]))
+    settings = dataset_settings(
+        config, run_id=run_id, phase=phase, index=index, repeat=repeat,
+        alpha=alpha, calibration_run=calibration_run, include_pgd_g=include_pgd_g,
+    )
+    expected = {f"{phase}_r{repeat}_{i}_{method}_{start}"
+                for i, (method, _) in enumerate(pairs) for start in config["initializations"]}
+    resuming = resume and output.exists()
+    if resuming:
+        saved = json.loads((output / "settings.json").read_text())
+        identity = ("configuration", "run_id", "phase", "dataset_index", "repeat_index",
+                    "selected_alpha", "calibration_run", "include_pgd_g")
+        if any(saved[key] != settings[key] for key in identity):
+            raise ValueError("Resume requires the original configuration, alpha and calibration reference")
+        completed = resume_trajectories(output, expected, config[phase]["updates"])
+        print(f"{config['regime']} resume: keeping {len(completed)}/{len(expected)} trajectories", flush=True)
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        (output / "datasets").mkdir()
+        (output / "trajectories").mkdir()
+        (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        completed = set()
+    outcome = dict(status="running", completed=len(completed), expected=len(expected))
+    if resuming:
+        outcome["resume"] = {"started_at_utc": settings["started_at_utc"], "runtime": settings["runtime"]}
 
     def checkpoint():
         temporary = output / "outcome.json.tmp"
         temporary.write_text(json.dumps(outcome, indent=2) + "\n")
         temporary.replace(output / "outcome.json")
 
-    settings = dataset_settings(
-        config, run_id=run_id, phase=phase, index=index, repeat=repeat,
-        alpha=alpha, calibration_run=calibration_run, include_pgd_g=include_pgd_g,
-    )
-    (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    if completed == expected:
+        outcome["status"] = "completed"
+        checkpoint()
+        return outcome
     checkpoint()
     try:
         # Generate the fixed observations and the four starts once for this dataset.
@@ -203,8 +271,10 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             repeat_index=repeat,
         )
         starts = make_initializations(config, repeat)
-        np.savez_compressed(output / f"datasets/repeat_{repeat}.npz", x_star=truth,
-                            initializations=np.stack([starts[initialization] for initialization in config["initializations"]]))
+        dataset_file = output / f"datasets/repeat_{repeat}.npz"
+        if not dataset_file.exists():
+            np.savez_compressed(dataset_file, x_star=truth,
+                                initializations=np.stack([starts[initialization] for initialization in config["initializations"]]))
 
         # Share the exact tall reduction across all methods, alphas and starts.
         prepared = None
@@ -215,16 +285,20 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         A.flags.writeable = y.flags.writeable = False
 
         # Run sequentially and flush each completed trajectory before moving on.
-        with (output / "iterations.csv").open("w", newline="") as iterations, \
-             (output / "trajectories.csv").open("w", newline="") as summaries:
+        mode = "a" if resuming else "w"
+        with (output / "iterations.csv").open(mode, newline="") as iterations, \
+             (output / "trajectories.csv").open(mode, newline="") as summaries:
             iteration_writer = csv.DictWriter(iterations, fieldnames=IDENTIFIERS + ["iteration"] + METRICS)
             summary_writer = csv.DictWriter(summaries, fieldnames=SUMMARY_FIELDS)
-            iteration_writer.writeheader()
-            summary_writer.writeheader()
+            if not resuming:
+                iteration_writer.writeheader()
+                summary_writer.writeheader()
             for pair_index, (method, method_alpha) in enumerate(pairs):
                 for initialization in config["initializations"]:
                     identifiers = dict(trajectory=f"{phase}_r{repeat}_{pair_index}_{method}_{initialization}", phase=phase,
                                        repeat=repeat, method=method, initialization=initialization, alpha=method_alpha)
+                    if identifiers["trajectory"] in completed:
+                        continue
                     summary = record_trajectory(
                         config, output, identifiers, starts[initialization], A, y, truth,
                         config[phase]["updates"], iteration_writer, summary_writer,
@@ -254,12 +328,14 @@ def main():
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--calibration-run")
     parser.add_argument("--include-pgd-g", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
     args = parser.parse_args()
     config = load_config(args.config)
     cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
     with threadpool_limits(limits=cpus):
         outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,
-                              alpha=args.alpha, calibration_run=args.calibration_run, include_pgd_g=args.include_pgd_g)
+                              alpha=args.alpha, calibration_run=args.calibration_run,
+                              include_pgd_g=args.include_pgd_g, resume=args.resume)
     if outcome["status"] != "completed":
         raise SystemExit("Dataset incomplete; completed trajectories retained")
 

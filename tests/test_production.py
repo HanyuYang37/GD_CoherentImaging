@@ -112,7 +112,7 @@ class TestGinsburg(unittest.TestCase):
     def test_submission_resources_and_interface(self):
         script=ROOT/'scripts/experiment_ginsburg.sbatch'
         text=script.read_text()
-        for directive in ('--account=stats','--nodes=1','--ntasks=1','--cpus-per-task=16','--mem=8G','--time=01:00:00','--output=gd-experiment-%A_%a.log'):
+        for directive in ('--account=stats','--nodes=1','--ntasks=1','--cpus-per-task=16','--mem=8G','--time=04:00:00','--output=gd-experiment-%A_%a.log'):
             self.assertIn('#SBATCH '+directive,text)
         self.assertIn('python -m sim.experiments',text)
         self.assertIn('--cpu-bind=verbose,cores',text)
@@ -126,8 +126,8 @@ class TestGinsburg(unittest.TestCase):
             stub.chmod(0o755)
             for cpus in ('16','6'):
                 env=dict(os.environ,PATH=str(root)+os.pathsep+os.environ['PATH'],SLURM_SUBMIT_DIR=str(root),SLURM_ARRAY_TASK_ID='3',SLURM_CPUS_PER_TASK=cpus,GD_BENCH_ACTIVATE=str(root/'activate'),GD_TEST_CAPTURE=str(root/'args'))
-                subprocess.run(['bash',str(script),'configs/ginsburg_tall.yaml','--phase','calibration','--run-id','cal'],env=env,check=True)
-                self.assertEqual((root/'args').read_text().splitlines(),['--ntasks=1',f'--cpus-per-task={cpus}','--cpu-bind=verbose,cores','python','-m','sim.experiments','--dataset-index','3','configs/ginsburg_tall.yaml','--phase','calibration','--run-id','cal',cpus,cpus])
+                subprocess.run(['bash',str(script),'configs/ginsburg_tall.yaml','--phase','calibration','--run-id','cal','--resume'],env=env,check=True)
+                self.assertEqual((root/'args').read_text().splitlines(),['--ntasks=1',f'--cpus-per-task={cpus}','--cpu-bind=verbose,cores','python','-m','sim.experiments','--dataset-index','3','configs/ginsburg_tall.yaml','--phase','calibration','--run-id','cal','--resume',cpus,cpus])
 
 
 if __name__=='__main__':
