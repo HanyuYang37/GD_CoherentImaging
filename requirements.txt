@@ -2,3 +2,4 @@ numpy
 scipy
 PyYAML
 matplotlib
+threadpoolctl>=3.1
