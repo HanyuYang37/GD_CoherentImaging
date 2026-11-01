@@ -1,4 +1,4 @@
-"""Plot saved evaluation CSVs only; no data generation or optimization imports."""
+"""Average saved Ginsburg CSV results and plot calibration/evaluation means."""
 
 import argparse
 import csv
@@ -15,170 +15,283 @@ import numpy as np
 COLORS = {"lower": "#0072B2", "upper": "#D55E00",
           "midpoint": "#009E73", "nonconstant": "#AA4499"}
 STYLES = {"alg1": "-", "alg2": "-", "pgd": "--", "pgd_g": ":"}
+METHOD_LABELS = {"alg1": "Algorithm 1", "alg2": "Algorithm 2",
+                 "pgd": "Ordinary PGD", "pgd_g": "PGD G-projection"}
 METRICS = ("amplitude_mse", "loss", "pg_residual", "rms_change")
-ZERO_DISPLAY_FLOOR = 1e-18  # Replace exact zeros only on logarithmic diagnostics.
+LABELS = ("Mean amplitude MSE", "Mean likelihood", "Mean PG residual", "Mean RMS iterate change")
+
+
+def read_iterations(path, updates, phase=None):
+    """Read complete curves keyed by (repeat, method, alpha, initialization)."""
+    grouped = {}
+    with Path(path).open() as handle:
+        for row in csv.DictReader(handle):
+            if phase is not None and row.get("phase", phase) != phase:
+                continue
+            alpha = float(row["alpha"]) if row["alpha"] else None
+            key = (int(row.get("repeat", 0)), row["method"], alpha, row["initialization"])
+            iteration = int(row["iteration"])
+            curve = grouped.setdefault(key, {})
+            if iteration in curve:
+                raise ValueError("Duplicate or unexpected iteration")
+            values = [float(row[metric]) if row[metric] else np.nan for metric in METRICS]
+            if not np.isfinite(values[:3]).all() or (iteration > 0 and not np.isfinite(values[3])):
+                raise ValueError("Nonfinite metrics")
+            curve[iteration] = values
+    curves = {}
+    for key, rows in grouped.items():
+        if sorted(rows) != list(range(updates + 1)):
+            raise ValueError("Missing or unexpected iterations")
+        curves[key] = np.array([rows[t] for t in range(updates + 1)], dtype=np.float64)
+    return curves
+
+
+def average_curves(curves):
+    """Arithmetic means across datasets, separately for each method/alpha/start."""
+    grouped = {}
+    for (_, method, alpha, start), values in curves.items():
+        grouped.setdefault((method, alpha, start), []).append(values)
+    return {key: np.mean(values, axis=0) for key, values in grouped.items()}
+
+
+def trajectory_pairs(settings):
+    config = settings["configuration"]
+    if settings["phase"] == "calibration":
+        return [("pgd", alpha) for alpha in config["calibration"]["alpha_candidates"]]
+    methods = config["evaluation"]["methods"] + (["pgd_g"] if settings.get("include_pgd_g") else [])
+    return [(method, settings["selected_alpha"] if method in ("pgd", "pgd_g") else None) for method in methods]
+
+
+def load_datasets(directory, phase):
+    """Check dataset/trajectory completeness, then average the saved metric curves."""
+    directory = Path(directory)
+    datasets, curves, common = set(), {}, None
+    for leaf in sorted(directory.glob("dataset_*")):
+        settings = json.loads((leaf / "settings.json").read_text())
+        config = settings["configuration"]
+        if settings["run_id"] != directory.parent.parent.name or config["regime"] != directory.name:
+            raise ValueError("Dataset belongs to a different run or regime")
+        index = settings["dataset_index"]
+        repeats = config[phase]["repeat_indices"]
+        if index in datasets:
+            raise ValueError("Duplicate dataset")
+        datasets.add(index)
+        if not 0 <= index < len(repeats) or settings["repeat_index"] != repeats[index] or settings["phase"] != phase:
+            raise ValueError("Unexpected dataset or phase")
+        identity = {name: settings[name] for name in
+                    ("configuration", "run_id", "phase", "selected_alpha", "calibration_run", "include_pgd_g")}
+        if common is not None and common != identity:
+            raise ValueError("Mixed configurations, runs or alpha selections")
+        common = identity
+        repeat = repeats[index]
+        pairs = trajectory_pairs(settings)
+        expected = {f"{phase}_r{repeat}_{i}_{method}_{start}": (repeat, method, alpha, start)
+                    for i, (method, alpha) in enumerate(pairs) for start in config["initializations"]}
+        outcome = json.loads((leaf / "outcome.json").read_text())
+        if outcome["status"] != "completed" or outcome["completed"] != len(expected):
+            raise ValueError("Incomplete dataset")
+        summaries = set()
+        with (leaf / "trajectories.csv").open() as handle:
+            for row in csv.DictReader(handle):
+                key = row["trajectory"]
+                if key in summaries or key not in expected:
+                    raise ValueError("Duplicate or unexpected trajectory")
+                summaries.add(key)
+                if row["status"] != "completed" or int(row["recorded_states"]) != config[phase]["updates"] + 1 or not (leaf / row["trace_file"]).is_file():
+                    raise ValueError("Incomplete trajectory")
+        if summaries != set(expected):
+            raise ValueError("Missing trajectories")
+        saved = read_iterations(leaf / "iterations.csv", config[phase]["updates"], phase)
+        if set(saved) != set(expected.values()):
+            raise ValueError("Missing or unexpected trajectory curves")
+        curves.update(saved)
+    if common is None or datasets != set(range(len(common["configuration"][phase]["repeat_indices"]))):
+        raise ValueError("Missing datasets")
+    settings = dict(common, status="completed", datasets=len(datasets),
+                    final_iteration=common["configuration"][phase]["updates"], alpha_selection="manual")
+    return dict(settings=settings, means=average_curves(curves))
+
+
+def save_aggregate(result, directory):
+    """Save means once, independently of where figures are rendered."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=False)
+    settings, means = result["settings"], result["means"]
+    with (directory / "mean_iterations.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["method", "alpha", "initialization", "iteration", *METRICS])
+        for (method, alpha, start), values in means.items():
+            for t, metrics in enumerate(values):
+                writer.writerow([method, alpha, start, t, *metrics[:3], "" if t == 0 else metrics[3]])
+    if settings["phase"] == "calibration":
+        with (directory / "final_mse_by_alpha.csv").open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["alpha", "initialization", "datasets", "final_iteration", "mean_final_amplitude_mse"])
+            for (_, alpha, start), values in means.items():
+                writer.writerow([alpha, start, settings["datasets"], settings["final_iteration"], values[-1, 0]])
+    (directory / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+
+
+def load_aggregate(directory):
+    """Load precomputed means directly; no raw-result loading or further averaging."""
+    directory = Path(directory)
+    settings = json.loads((directory / "settings.json").read_text())
+    if settings["status"] != "completed":
+        raise ValueError("Incomplete aggregate")
+    phase, config = settings["phase"], settings["configuration"]
+    curves = read_iterations(directory / "mean_iterations.csv", config[phase]["updates"])
+    means = {(method, alpha, start): values for (_, method, alpha, start), values in curves.items()}
+    # Earlier aggregates omitted this optional-method flag from their settings.
+    if "include_pgd_g" not in settings:
+        settings["include_pgd_g"] = any(method == "pgd_g" for method, _, _ in means)
+    expected = {(method, alpha, start) for method, alpha in trajectory_pairs(settings)
+                for start in config["initializations"]}
+    if set(means) != expected:
+        raise ValueError("Missing or unexpected aggregate series")
+    return dict(settings=settings, means=means)
+
+
+def aggregate_arrays(config, root, run_id, phase):
+    """Keep the existing aggregation caller interface; plotting is separate."""
+    directory = Path(root) / run_id / phase / config["regime"]
+    if (directory / "aggregate").exists():
+        raise FileExistsError("Preserving existing aggregate")
+    result = load_datasets(directory, phase)
+    if result["settings"]["configuration"] != config:
+        raise ValueError("Configuration does not match saved results")
+    save_aggregate(result, directory / "aggregate")
+    return result["means"]
 
 
 def load_results(root):
-    """Read settings and evaluation curves, keyed by (repeat, method, start).
-
-    Assume the saved pilot schema. Each metric and iteration array has T+1
-    entries. Calibration rows are excluded before grouping or averaging.
-    """
+    """Small historical pilot reader, returning the same means used by Ginsburg plots."""
     results = {}
     for regime in ("tall", "fat"):
         directory = Path(root) / regime
         settings = json.loads((directory / "settings.json").read_text())
-        grouped = {}
-        with (directory / "iterations.csv").open() as handle:
-            for row in csv.DictReader(handle):
-                if row["phase"] == "evaluation":
-                    key = (int(row["repeat"]), row["method"], row["initialization"])
-                    grouped.setdefault(key, []).append(row)
-        curves = {}
-        for key, rows in grouped.items():
-            rows.sort(key=lambda row: int(row["iteration"]))
-            curves[key] = {"iteration": np.array([int(row["iteration"]) for row in rows])}
-            for metric in METRICS:
-                curves[key][metric] = np.array(
-                    [float(row[metric]) if row[metric] else np.nan for row in rows],
-                    dtype=np.float64,
-                )
-        results[regime] = {"settings": settings, "curves": curves}
+        config = settings["configuration"]
+        curves = read_iterations(directory / "iterations.csv", config["evaluation"]["updates"], "evaluation")
+        expected = {(repeat, method, settings["selected_alpha"] if method in ("pgd", "pgd_g") else None, start)
+                    for repeat in config["evaluation"]["repeat_indices"]
+                    for method in config["evaluation"]["methods"] for start in config["initializations"]}
+        if set(curves) != expected:
+            raise ValueError("Missing or unexpected historical evaluation curves")
+        settings = dict(settings, phase="evaluation", datasets=len(config["evaluation"]["repeat_indices"]))
+        results[regime] = dict(settings=settings, means=average_curves(curves))
     return results
 
 
-def mean_mse(result, method, initialization):
-    """Return the arithmetic mean of per-repeat MSE arrays, before log scaling."""
-    repeats = result["settings"]["configuration"]["evaluation"]["repeat_indices"]
-    values = [result["curves"][(repeat, method, initialization)]["amplitude_mse"]
-              for repeat in repeats]
-    return np.mean(values, axis=0)
+def add_legends(fig, means):
+    starts = list(dict.fromkeys(start for group in means for _, _, start in group))
+    methods = list(dict.fromkeys(method for group in means for method, _, _ in group))
+    colors = [Line2D([], [], color=COLORS[start], label=start.capitalize()) for start in starts]
+    styles = [Line2D([], [], color="#333333", linestyle=STYLES[method], label=METHOD_LABELS[method]) for method in methods]
+    fig.legend(handles=colors, title="Initialization", ncol=len(starts), frameon=False,
+               loc="lower left", bbox_to_anchor=(.06, .04))
+    fig.legend(handles=styles, title="Method", frameon=False,
+               loc="lower left", bbox_to_anchor=(.62, .025))
 
 
-def draw_curves(ax, result, metric, repeat=None, first_iteration=0, logarithmic=True):
-    """Draw every saved iteration; repeat=None selects arithmetic mean MSE."""
-    config = result["settings"]["configuration"]
-    for method in config["evaluation"]["methods"]:
-        for initialization in config["initializations"]:
-            if repeat is None:
-                iterations = np.arange(config["evaluation"]["updates"] + 1)
-                values = mean_mse(result, method, initialization)
-            else:
-                curve = result["curves"][(repeat, method, initialization)]
-                iterations, values = curve["iteration"], curve[metric]
-            keep = iterations >= first_iteration
-            displayed = values[keep]
-            if logarithmic and metric != "amplitude_mse":
-                displayed = np.where(displayed == 0, ZERO_DISPLAY_FLOOR, displayed)
-            line, = ax.plot(iterations[keep], displayed, color=COLORS[initialization],
-                            linestyle=STYLES[method], linewidth=1.65)
-            line.set_gid(f"{config['regime']}|{repeat}|{method}|{initialization}|{metric}")
-    ax.set_xlim(first_iteration, config["evaluation"]["updates"])
-    ax.set_xticks(np.arange(first_iteration, config["evaluation"]["updates"] + 1,
-                           5 if first_iteration else 20))
-    ax.set_xlabel("Iteration $t$")
-    if logarithmic:
-        ax.set_yscale("log")
-    else:
-        ax.ticklabel_format(axis="y", style="plain", useOffset=False)
-    ax.grid(axis="y", which="major", color="#dddddd", linewidth=0.6)
-    ax.spines[["top", "right"]].set_visible(False)
-
-
-def add_legends(fig):
-    """Separate initialization colors from method line styles below the panels."""
-    colors = [Line2D([], [], color=color, linewidth=2, label=name.capitalize())
-              for name, color in COLORS.items()]
-    methods = [Line2D([], [], color="#333333", linewidth=1.8, linestyle=style, label=label)
-               for style, label in (("-", "Algorithm 1 (tall) / Algorithm 2 (fat)"),
-                                    ("--", "Ordinary PGD"), (":", "Projection-only ablation (fat)"))]
-    fig.legend(handles=colors, title="Initialization (color)", ncol=4, frameon=False,
-               loc="lower left", bbox_to_anchor=(0.065, 0.055), columnspacing=1.2)
-    fig.legend(handles=methods, title="Method (line style)", frameon=False,
-               loc="lower left", bbox_to_anchor=(0.57, 0.045), handlelength=3)
-
-
-def panel_details(result):
-    """Format dimensions and selected baseline step from the saved settings."""
-    settings = result["settings"]
+def plot_calibration(result):
+    """Final-iterate MSE versus alpha and all iteration diagnostics, separated by start."""
+    settings, means = result["settings"], result["means"]
     config = settings["configuration"]
-    return f"$n={config['n']}$, $m={config['m']}$; baseline PGD $\\alpha={settings['selected_alpha']:g}$"
+    alphas = config["calibration"]["alpha_candidates"]
+    starts = config["initializations"]
+    title = f"{config['regime'].capitalize()} — {settings['datasets']} datasets"
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    for start in starts:
+        ax.plot(alphas, [means[("pgd", alpha, start)][-1, 0] for alpha in alphas],
+                color=COLORS[start], marker="o", label=start.capitalize())
+    ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha", ylabel="Mean final amplitude MSE",
+           title=title + f"; update {config['calibration']['updates']}")
+    ax.legend(frameon=False)
+    figures = {"final_mse_vs_alpha": fig}
+    columns = min(5, len(alphas))
+    rows = (len(alphas) + columns - 1) // columns
+    for column, metric in enumerate(METRICS):
+        fig, axes = plt.subplots(rows, columns, figsize=(3.6 * columns, 3 * rows + .7), squeeze=False, sharex=True)
+        for ax, alpha in zip(axes.flat, alphas):
+            for start in starts:
+                values = means[("pgd", alpha, start)][:, column]
+                ax.plot(np.arange(len(values)), values, color=COLORS[start], label=start.capitalize())
+            ax.set(title=f"Ordinary PGD alpha={alpha:.4g}", xlabel="Update", ylabel=LABELS[column])
+            if metric in ("amplitude_mse", "pg_residual"):
+                ax.set_yscale("log")
+        for ax in list(axes.flat)[len(alphas):]:
+            ax.set_visible(False)
+        fig.suptitle(title)
+        fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="lower center", ncol=len(starts), frameon=False)
+        fig.tight_layout(rect=(0, .06 / rows, 1, .95))
+        figures[f"iterations_{metric}"] = fig
+    return figures
 
 
 def plot_mean(results):
-    """Two-panel draft: mean amplitude MSE across the configured repeats."""
-    fig, axes = plt.subplots(1, 2, figsize=(11.8, 5.5), sharey=True)
-    fig.subplots_adjust(left=0.075, right=0.98, bottom=0.28, top=0.86, wspace=0.16)
-    for ax, (regime, result) in zip(axes, results.items()):
-        count = len(result["settings"]["configuration"]["evaluation"]["repeat_indices"])
-        draw_curves(ax, result, "amplitude_mse")
-        ax.set_title(f"{regime.capitalize()} — {count} evaluation repeats\n{panel_details(result)}", pad=12)
+    """Plot the tall/fat evaluation means directly on two shared-scale panels."""
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 6), sharey=True)
+    fig.subplots_adjust(left=.075, right=.98, bottom=.33, top=.82, wspace=.16)
+    for ax, regime in zip(axes, ("tall", "fat")):
+        result = results[regime]
+        settings, means = result["settings"], result["means"]
+        config = settings["configuration"]
+        for (method, alpha, start), values in means.items():
+            line, = ax.plot(np.arange(len(values)), values[:, 0], color=COLORS[start], linestyle=STYLES[method])
+            line.set_gid(f"{regime}|{method}|{start}|amplitude_mse")
+        ax.set(xlabel="Update", yscale="log", xlim=(0, config["evaluation"]["updates"]),
+               title=f"{regime.capitalize()} — {settings['datasets']} datasets\n"
+                     f"n={config['n']}, m={config['m']}; PGD alpha={settings['selected_alpha']:g}")
+        ax.grid(axis="y", which="major", color="#dddddd", linewidth=.6)
+        ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel("Mean amplitude MSE")
-    add_legends(fig)
-#    fig.text(0.075, 0.015, "Arithmetic mean of MSE before log scaling. All methods and starts retained.", fontsize=9)
+    add_legends(fig, [result["means"] for result in results.values()])
     return fig
 
 
-def plot_by_repeat(results):
-    """Individual evaluation trajectories, with shared log-MSE limits per regime."""
-    fig, axes = plt.subplots(2, 3, figsize=(14.5, 8.2), sharey="row")
-    fig.subplots_adjust(left=0.065, right=0.98, bottom=0.22, top=0.92, hspace=0.48, wspace=0.16)
-    for row, (regime, result) in enumerate(results.items()):
-        repeats = result["settings"]["configuration"]["evaluation"]["repeat_indices"]
-        for ax, repeat in zip(axes[row], repeats):
-            draw_curves(ax, result, "amplitude_mse", repeat=repeat)
-            ax.set_title(f"{regime.capitalize()} — repeat {repeat}\n{panel_details(result)}", fontsize=10.5, pad=10)
-        axes[row, 0].set_ylabel("Amplitude MSE")
-    add_legends(fig)
-    fig.text(0.065, 0.015, "Per-repeat trajectories.", fontsize=9)
-    return fig
-
-
-def plot_late(results):
-    """Repeat 3, all iterations 80--100; exact log-axis zeros use a display floor."""
-    fig, axes = plt.subplots(2, 3, figsize=(14.5, 8.2))
-    fig.subplots_adjust(left=0.075, right=0.98, bottom=0.22, top=0.92, hspace=0.48, wspace=0.30)
-    columns = (("loss", "Likelihood", "$F(s^t)$"),
-               ("pg_residual", "Euclidean PG residual", "PG residual"),
-               ("rms_change", "RMS iterate change", "RMS change"))
-    zeros = 0
-    for row, (regime, result) in enumerate(results.items()):
-        for ax, (metric, title, ylabel) in zip(axes[row], columns):
-            draw_curves(ax, result, metric, repeat=3, first_iteration=80, logarithmic=metric != "loss")
-            ax.set_title(f"{regime.capitalize()} — {title}\nRepeat 3; {panel_details(result)}", fontsize=10.5, pad=10)
-            ax.set_ylabel(ylabel)
-            if metric != "loss":
-                zeros += sum(np.count_nonzero(curve[metric][curve["iteration"] >= 80] == 0)
-                             for key, curve in result["curves"].items() if key[0] == 3)
-    add_legends(fig)
-    fig.text(0.075, 0.015,
-             f"All iterations retained. {zeros} exact zeros displayed at {ZERO_DISPLAY_FLOOR:g}.",
-             fontsize=9)
-    return fig
+def save_array_figure(fig, output, name):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    for extension in ("png", "pdf"):
+        fig.savefig(output / f"{name}.{extension}", dpi=180, bbox_inches="tight")
+    plt.close(fig)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--results", type=Path, default=Path("results/pilot"))
+    parser.add_argument("--results", type=Path, default=Path("results/ginsburg"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--run-id")
+    parser.add_argument("--phase", choices=("calibration", "evaluation"), default="evaluation")
+    parser.add_argument("--regime", choices=("tall", "fat", "both"), default="both")
+    parser.add_argument("--historical", action="store_true")
     args = parser.parse_args()
-    output = args.output if args.output is not None else args.results / "figures"
-    output.mkdir(parents=True, exist_ok=True)
-    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10,
-                         "axes.titlesize": 11, "axes.labelsize": 10,
-                         "axes.edgecolor": "#555555", "axes.linewidth": 0.8,
-                         "legend.fontsize": 9, "legend.title_fontsize": 10,
-                         "pdf.fonttype": 42, "path.simplify": False})
-    results = load_results(args.results)
-    for name, plot in (("optimization_mean", plot_mean),
-                       ("optimization_by_repeat", plot_by_repeat),
-                       ("late_iteration_diagnostics", plot_late)):
-        fig = plot(results)
-        fig.savefig(output / f"{name}.png", dpi=300, bbox_inches="tight", facecolor="white")
-        if name == "optimization_mean":
-            fig.savefig(output / f"{name}.pdf", bbox_inches="tight", facecolor="white")
-        plt.close(fig)
+    if args.historical:
+        if args.phase != "evaluation" or args.regime != "both":
+            parser.error("Historical reading supports the two-panel evaluation figure")
+        results = load_results(args.results)
+        output = args.output or args.results / "figures"
+    else:
+        if not args.run_id or Path(args.run_id).name != args.run_id or args.run_id in (".", ".."):
+            parser.error("Supply a simple --run-id")
+        if args.phase == "evaluation" and args.regime != "both":
+            parser.error("Evaluation plots require both tall and fat results")
+        directory = args.results / args.run_id / args.phase
+        output = args.output or directory / "figures"
+        results = {}
+        for regime in (("tall", "fat") if args.regime == "both" else (args.regime,)):
+            aggregate = directory / regime / "aggregate"
+            if not aggregate.exists():
+                result = load_datasets(directory / regime, args.phase)
+                save_aggregate(result, aggregate)
+            else:
+                result = load_aggregate(aggregate)
+            results[regime] = result
+    if args.phase == "calibration":
+        for regime, result in results.items():
+            for name, fig in plot_calibration(result).items():
+                save_array_figure(fig, output, f"{regime}_{name}")
+    else:
+        save_array_figure(plot_mean(results), output, "optimization_mean")
     print(f"Saved figures to {output}")
 
 
