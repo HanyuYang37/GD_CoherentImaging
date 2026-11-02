@@ -214,6 +214,11 @@ def plot_calibration(result):
     ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha", ylabel="Mean final amplitude MSE",
            title=title + f" × {len(starts)} starts; update {config['calibration']['updates']}")
     figures["final_mse_vs_alpha_mean"] = fig
+    for figure in figures.values():
+        ax = figure.axes[0]
+        ticks = [alphas[0], *(tick for tick in ax.get_xticks() if alphas[0] < tick < alphas[-1]), alphas[-1]]
+        ax.set_xticks(ticks, labels=[f"{tick:g}" for tick in ticks])
+        ax.tick_params(axis="x", which="minor", labelbottom=False)
     columns = min(5, len(alphas))
     rows = (len(alphas) + columns - 1) // columns
     for column, metric in enumerate(METRICS):

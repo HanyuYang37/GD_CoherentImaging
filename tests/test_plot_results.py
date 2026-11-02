@@ -176,6 +176,31 @@ class TestPlotResults(unittest.TestCase):
                 self.assertIn('Algorithm 1', labels)
                 self.assertIn('Algorithm 2', labels)
 
+    def test_calibration_alpha_ticks_label_both_endpoints(self):
+        for regime, bounds, ticks in [('tall', (.0625, 4), [.0625, .1, 1, 4]),
+                                      ('fat', (.5, 32), [.5, 1, 10, 32])]:
+            with self.subTest(regime=regime), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixture(root, regime=regime, phase='calibration')
+                result = plots.load_datasets(root / 'run/calibration' / regime, 'calibration')
+                config = result['settings']['configuration']
+                replacement = dict(zip(config['calibration']['alpha_candidates'], bounds))
+                config['calibration']['alpha_candidates'] = list(bounds)
+                result['means'] = {(method, replacement[alpha], start): values
+                                   for (method, alpha, start), values in result['means'].items()}
+                figures = plots.plot_calibration(result)
+                for name in ('final_mse_vs_alpha', 'final_mse_vs_alpha_mean'):
+                    fig = figures[name]
+                    fig.canvas.draw()
+                    ax = fig.axes[0]
+                    np.testing.assert_array_equal(ax.get_xticks(), ticks)
+                    labels = ax.get_xticklabels()
+                    self.assertEqual([label.get_text() for label in labels], [str(tick).removesuffix('.0') for tick in ticks])
+                    self.assertTrue(all(label.get_visible() for label in labels))
+                    boxes = [label.get_window_extent() for label in labels]
+                    self.assertFalse(any(left.overlaps(right) for left, right in zip(boxes, boxes[1:])))
+                plt.close('all')
+
     def test_cli_honors_output_and_replots_saved_aggregates(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
