@@ -136,10 +136,17 @@ class TestPlotResults(unittest.TestCase):
             expected = fixture(root, phase='calibration')
             result = plots.load_datasets(root / 'run/calibration/tall', 'calibration')
             figures = plots.plot_calibration(result)
-            self.assertEqual(set(figures), {'final_mse_vs_alpha', *(f'iterations_{m}' for m in plots.METRICS)})
+            self.assertEqual(set(figures), {'final_mse_vs_alpha', 'final_mse_vs_alpha_mean',
+                                           *(f'iterations_{m}' for m in plots.METRICS)})
             for line, start in zip(figures['final_mse_vs_alpha'].axes[0].lines, STARTS):
                 np.testing.assert_array_equal(line.get_xdata(), [.1, .4])
                 np.testing.assert_array_equal(line.get_ydata(), [expected[('pgd', a, start)][-1, 0] for a in (.1, .4)])
+            mean_ax = figures['final_mse_vs_alpha_mean'].axes[0]
+            self.assertEqual(len(mean_ax.lines), 1)
+            self.assertEqual((mean_ax.get_xscale(), mean_ax.get_yscale()), ('log', 'log'))
+            np.testing.assert_array_equal(mean_ax.lines[0].get_xdata(), [.1, .4])
+            # Arithmetic mean over both datasets and all four starts, at the final iterate.
+            np.testing.assert_array_equal(mean_ax.lines[0].get_ydata(), [25., 35.])
             for column, metric in enumerate(plots.METRICS):
                 for ax, alpha in zip(figures[f'iterations_{metric}'].axes, (.1, .4)):
                     self.assertEqual(len(ax.lines), 4)
@@ -247,7 +254,8 @@ class TestPlotResults(unittest.TestCase):
                  patch.object(plots, 'load_datasets', side_effect=AssertionError('Rereading raw results')), \
                  patch.object(plots, 'save_array_figure', side_effect=capture):
                 plots.main()
-            self.assertEqual(len(saved), 5)
+            self.assertEqual(len(saved), 6)
+            self.assertIn((output, 'tall_final_mse_vs_alpha_mean'), saved)
             self.assertTrue(all(path == output for path, _ in saved))
             self.assertEqual(before, hashes(phase))
 

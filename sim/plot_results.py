@@ -193,7 +193,7 @@ def add_legends(fig, means):
 
 
 def plot_calibration(result):
-    """Final-iterate MSE versus alpha and all iteration diagnostics, separated by start."""
+    """Final MSE by start and averaged over starts, plus iteration diagnostics."""
     settings, means = result["settings"], result["means"]
     config = settings["configuration"]
     alphas = config["calibration"]["alpha_candidates"]
@@ -207,6 +207,13 @@ def plot_calibration(result):
            title=title + f"; update {config['calibration']['updates']}")
     ax.legend(frameon=False)
     figures = {"final_mse_vs_alpha": fig}
+    final_mse = [np.mean([means[("pgd", alpha, start)][-1, 0] for start in starts])
+                 for alpha in alphas]
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    ax.plot(alphas, final_mse, color="#0072B2", marker="o")
+    ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha", ylabel="Mean final amplitude MSE",
+           title=title + f" × {len(starts)} starts; update {config['calibration']['updates']}")
+    figures["final_mse_vs_alpha_mean"] = fig
     columns = min(5, len(alphas))
     rows = (len(alphas) + columns - 1) // columns
     for column, metric in enumerate(METRICS):
