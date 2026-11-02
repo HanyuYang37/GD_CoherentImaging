@@ -256,9 +256,11 @@ def plot_calibration(result):
     return figures
 
 
-def plot_mean(results, *, average_starts=False):
+def plot_mean(results, *, average_starts=False, metric="amplitude_mse"):
     """Plot evaluation means by start, or one arithmetic-mean curve per method."""
-    fig, axes = plt.subplots(1, 2, figsize=(11.8, 6), sharey=True)
+    column = METRICS.index(metric)
+    ylabel = "Mean likelihood loss" if metric == "loss" else LABELS[column]
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 6), sharey=metric != "loss")
     fig.subplots_adjust(left=.075, right=.98, bottom=.14 if average_starts else .33, top=.82, wspace=.16)
     for ax, regime in zip(axes, ("tall", "fat")):
         result = results[regime]
@@ -267,24 +269,27 @@ def plot_mean(results, *, average_starts=False):
         if average_starts:
             pairs = dict.fromkeys((method, alpha) for method, alpha, _ in means)
             for method, alpha in pairs:
-                values = np.mean([means[(method, alpha, start)][:, 0]
+                values = np.mean([means[(method, alpha, start)][:, column]
                                   for start in config["initializations"]], axis=0)
                 line, = ax.plot(np.arange(len(values)), values, color=METHOD_COLORS[method],
                                 linestyle=STYLES[method], label=METHOD_LABELS[method])
-                line.set_gid(f"{regime}|{method}|mean|amplitude_mse")
+                line.set_gid(f"{regime}|{method}|mean|{metric}")
             ax.legend(frameon=False)
         else:
             for (method, alpha, start), values in means.items():
-                line, = ax.plot(np.arange(len(values)), values[:, 0], color=COLORS[start], linestyle=STYLES[method])
-                line.set_gid(f"{regime}|{method}|{start}|amplitude_mse")
+                line, = ax.plot(np.arange(len(values)), values[:, column], color=COLORS[start], linestyle=STYLES[method])
+                line.set_gid(f"{regime}|{method}|{start}|{metric}")
         title = f"{regime.capitalize()} — {settings['datasets']} datasets"
         if average_starts:
             title += f" × {len(config['initializations'])} starts"
-        ax.set(xlabel="Update", yscale="log", xlim=(0, config["evaluation"]["updates"]),
+        ax.set(xlabel="Update", yscale="log" if metric in ("amplitude_mse", "pg_residual") else "linear",
+               xlim=(0, config["evaluation"]["updates"]),
                title=title + f"\nn={config['n']}, m={config['m']}; PGD alpha={settings['selected_alpha']:g}")
         ax.grid(axis="y", which="major", color="#dddddd", linewidth=.6)
         ax.spines[["top", "right"]].set_visible(False)
-    axes[0].set_ylabel("Mean amplitude MSE")
+    axes[0].set_ylabel(ylabel)
+    if metric == "loss":
+        axes[1].set_ylabel(ylabel)
     if not average_starts:
         add_legends(fig, [result["means"] for result in results.values()])
     return fig
@@ -337,6 +342,7 @@ def main():
     else:
         save_array_figure(plot_mean(results), output, "optimization_mean")
         save_array_figure(plot_mean(results, average_starts=True), output, "optimization_mean_over_starts")
+        save_array_figure(plot_mean(results, average_starts=True, metric="loss"), output, "likelihood_mean_over_starts")
     print(f"Saved figures to {output}")
 
 

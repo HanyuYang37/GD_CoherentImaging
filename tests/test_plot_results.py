@@ -201,7 +201,7 @@ class TestPlotResults(unittest.TestCase):
                     self.assertFalse(any(left.overlaps(right) for left, right in zip(boxes, boxes[1:])))
                 plt.close('all')
 
-    def test_evaluation_averages_four_starts_separately_for_each_method(self):
+    def test_evaluation_averages_four_starts_for_each_method_and_metric(self):
         expected = {'alg1': [50., 12.5, 3.125, 25.], 'alg2': [50., 12.5, 3.125, 25.],
                     'pgd': [70., 17.5, 4.375, 35.], 'pgd_g': [90., 22.5, 5.625, 45.]}
         for optional in (False, True):
@@ -214,23 +214,28 @@ class TestPlotResults(unittest.TestCase):
                     plots.save_aggregate(plots.load_datasets(phase, 'evaluation'), phase / 'aggregate')
                     results[regime] = plots.load_aggregate(phase / 'aggregate')
                 before = hashes(root)
-                fig = plots.plot_mean(results, average_starts=True)
-                self.assertEqual(len(fig.axes), 2)
-                self.assertEqual(len(fig.legends), 0)
-                for ax, regime in zip(fig.axes, ('tall', 'fat')):
-                    methods = ['alg1' if regime == 'tall' else 'alg2', 'pgd']
-                    if optional and regime == 'fat':
-                        methods.append('pgd_g')
-                    self.assertEqual(len(ax.lines), len(methods))
-                    self.assertEqual(ax.get_yscale(), 'log')
-                    self.assertEqual(len({line.get_color() for line in ax.lines}), len(methods))
-                    labels = [text.get_text() for text in ax.get_legend().get_texts()]
-                    self.assertEqual(labels, [plots.METHOD_LABELS[method] for method in methods])
-                    for line, method in zip(ax.lines, methods):
-                        self.assertEqual(line.get_gid(), f'{regime}|{method}|mean|amplitude_mse')
-                        np.testing.assert_array_equal(line.get_xdata(), np.arange(4))
-                        # Known arithmetic means over both datasets and all four starts, before log scaling.
-                        np.testing.assert_array_equal(line.get_ydata(), expected[method])
+                for metric, offset in [('amplitude_mse', 0), ('loss', 100)]:
+                    with self.subTest(metric=metric):
+                        fig = plots.plot_mean(results, average_starts=True, metric=metric)
+                        self.assertEqual(len(fig.axes), 2)
+                        self.assertEqual(len(fig.legends), 0)
+                        self.assertEqual(fig.axes[0].get_shared_y_axes().joined(*fig.axes), metric == 'amplitude_mse')
+                        for ax, regime in zip(fig.axes, ('tall', 'fat')):
+                            methods = ['alg1' if regime == 'tall' else 'alg2', 'pgd']
+                            if optional and regime == 'fat':
+                                methods.append('pgd_g')
+                            self.assertEqual(len(ax.lines), len(methods))
+                            self.assertEqual(ax.get_yscale(), 'linear' if metric == 'loss' else 'log')
+                            if metric == 'loss':
+                                self.assertEqual(ax.get_ylabel(), 'Mean likelihood loss')
+                            self.assertEqual(len({line.get_color() for line in ax.lines}), len(methods))
+                            labels = [text.get_text() for text in ax.get_legend().get_texts()]
+                            self.assertEqual(labels, [plots.METHOD_LABELS[method] for method in methods])
+                            for line, method in zip(ax.lines, methods):
+                                self.assertEqual(line.get_gid(), f'{regime}|{method}|mean|{metric}')
+                                np.testing.assert_array_equal(line.get_xdata(), np.arange(4))
+                                # Known arithmetic means over both datasets and all four starts.
+                                np.testing.assert_array_equal(line.get_ydata(), np.array(expected[method]) + offset)
                 self.assertEqual(before, hashes(root))
 
     def test_cli_honors_output_and_replots_saved_aggregates(self):
@@ -252,6 +257,8 @@ class TestPlotResults(unittest.TestCase):
                 self.assertTrue((root / folder / 'optimization_mean.pdf').is_file())
                 self.assertTrue((root / folder / 'optimization_mean_over_starts.png').is_file())
                 self.assertTrue((root / folder / 'optimization_mean_over_starts.pdf').is_file())
+                self.assertTrue((root / folder / 'likelihood_mean_over_starts.png').is_file())
+                self.assertTrue((root / folder / 'likelihood_mean_over_starts.pdf').is_file())
 
     def test_small_historical_reader_uses_the_same_evaluation_plot(self):
         with tempfile.TemporaryDirectory() as directory:
