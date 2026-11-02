@@ -284,6 +284,51 @@ class TestPlotResults(unittest.TestCase):
             self.assertTrue(all(path == output for path, _ in saved))
             self.assertEqual(before, hashes(phase))
 
+    def test_calibration_cli_combines_tall_and_fat_saved_means(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for regime in ('tall', 'fat'):
+                fixture(root, regime=regime, phase='calibration')
+                phase = root / 'run/calibration' / regime
+                result = plots.load_datasets(phase, 'calibration')
+                if regime == 'fat':
+                    # Distinct saved means check that each panel uses the right aggregate.
+                    for values in result['means'].values():
+                        values[:, 0] *= 2
+                plots.save_aggregate(result, phase / 'aggregate')
+            before = hashes(root / 'run')
+            output = root / 'chosen-figures'
+            saved = {}
+            save_figure = plots.save_array_figure
+
+            def capture(fig, destination, name):
+                saved[name] = fig
+                self.assertEqual(destination, output)
+                if name == 'final_mse_vs_alpha_mean':
+                    save_figure(fig, destination, name)
+                else:
+                    plt.close(fig)
+
+            argv = ['plot_results', '--results', str(root), '--run-id', 'run',
+                    '--phase', 'calibration', '--output', str(output)]
+            with patch('sys.argv', argv), patch('sys.stdout', new_callable=io.StringIO), \
+                 patch.object(plots, 'load_datasets', side_effect=AssertionError('Rereading raw results')), \
+                 patch.object(plots, 'save_array_figure', side_effect=capture):
+                plots.main()
+            fig = saved['final_mse_vs_alpha_mean']
+            self.assertEqual(len(fig.axes), 2)
+            for ax, regime, expected in zip(fig.axes, ('Tall', 'Fat'), ([25., 35.], [50., 70.])):
+                self.assertTrue(ax.get_title().startswith(regime))
+                self.assertEqual(len(ax.lines), 1)
+                self.assertEqual((ax.get_xscale(), ax.get_yscale()), ('log', 'log'))
+                np.testing.assert_array_equal(ax.lines[0].get_xdata(), [.1, .4])
+                np.testing.assert_array_equal(ax.lines[0].get_ydata(), expected)
+                self.assertEqual([label.get_text() for label in ax.get_xticklabels()], ['0.1', '0.4'])
+            self.assertTrue(fig.axes[0].get_shared_y_axes().joined(*fig.axes))
+            self.assertTrue((output / 'final_mse_vs_alpha_mean.png').is_file())
+            self.assertTrue((output / 'final_mse_vs_alpha_mean.pdf').is_file())
+            self.assertEqual(before, hashes(root / 'run'))
+
 
 if __name__ == '__main__':
     unittest.main()

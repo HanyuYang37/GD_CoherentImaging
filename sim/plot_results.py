@@ -192,6 +192,32 @@ def add_legends(fig, means):
                loc="lower left", bbox_to_anchor=(.62, .025))
 
 
+def label_alpha_ticks(ax, alphas):
+    ticks = [alphas[0], *(tick for tick in ax.get_xticks() if alphas[0] < tick < alphas[-1]), alphas[-1]]
+    ax.set_xticks(ticks, labels=[f"{tick:g}" for tick in ticks])
+    ax.tick_params(axis="x", which="minor", labelbottom=False)
+
+
+def plot_calibration_means(results):
+    """Final PGD MSE averaged over starts, with tall and fat side by side."""
+    regimes = [regime for regime in ("tall", "fat") if regime in results]
+    fig, axes = plt.subplots(1, len(regimes), figsize=(7 * len(regimes), 5),
+                             squeeze=False, sharey=True, layout="constrained")
+    for ax, regime in zip(axes[0], regimes):
+        settings, means = results[regime]["settings"], results[regime]["means"]
+        config = settings["configuration"]
+        alphas, starts = config["calibration"]["alpha_candidates"], config["initializations"]
+        final_mse = [np.mean([means[("pgd", alpha, start)][-1, 0] for start in starts])
+                     for alpha in alphas]
+        ax.plot(alphas, final_mse, color="#0072B2", marker="o")
+        ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha",
+               title=f"{regime.capitalize()} — {settings['datasets']} datasets × {len(starts)} starts; "
+                     f"update {config['calibration']['updates']}")
+        label_alpha_ticks(ax, alphas)
+    axes[0, 0].set_ylabel("Mean final amplitude MSE")
+    return fig
+
+
 def plot_calibration(result):
     """Final MSE by start and averaged over starts, plus iteration diagnostics."""
     settings, means = result["settings"], result["means"]
@@ -206,19 +232,9 @@ def plot_calibration(result):
     ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha", ylabel="Mean final amplitude MSE",
            title=title + f"; update {config['calibration']['updates']}")
     ax.legend(frameon=False)
-    figures = {"final_mse_vs_alpha": fig}
-    final_mse = [np.mean([means[("pgd", alpha, start)][-1, 0] for start in starts])
-                 for alpha in alphas]
-    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
-    ax.plot(alphas, final_mse, color="#0072B2", marker="o")
-    ax.set(xscale="log", yscale="log", xlabel="Ordinary PGD alpha", ylabel="Mean final amplitude MSE",
-           title=title + f" × {len(starts)} starts; update {config['calibration']['updates']}")
-    figures["final_mse_vs_alpha_mean"] = fig
-    for figure in figures.values():
-        ax = figure.axes[0]
-        ticks = [alphas[0], *(tick for tick in ax.get_xticks() if alphas[0] < tick < alphas[-1]), alphas[-1]]
-        ax.set_xticks(ticks, labels=[f"{tick:g}" for tick in ticks])
-        ax.tick_params(axis="x", which="minor", labelbottom=False)
+    label_alpha_ticks(ax, alphas)
+    figures = {"final_mse_vs_alpha": fig,
+               "final_mse_vs_alpha_mean": plot_calibration_means({config["regime"]: result})}
     columns = min(5, len(alphas))
     rows = (len(alphas) + columns - 1) // columns
     for column, metric in enumerate(METRICS):
@@ -302,6 +318,8 @@ def main():
         for regime, result in results.items():
             for name, fig in plot_calibration(result).items():
                 save_array_figure(fig, output, f"{regime}_{name}")
+        if len(results) == 2:
+            save_array_figure(plot_calibration_means(results), output, "final_mse_vs_alpha_mean")
     else:
         save_array_figure(plot_mean(results), output, "optimization_mean")
     print(f"Saved figures to {output}")
