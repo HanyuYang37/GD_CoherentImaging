@@ -17,6 +17,7 @@ COLORS = {"lower": "#0072B2", "upper": "#D55E00",
 STYLES = {"alg1": "-", "alg2": "-", "pgd": "--", "pgd_g": ":"}
 METHOD_LABELS = {"alg1": "Algorithm 1", "alg2": "Algorithm 2",
                  "pgd": "Ordinary PGD", "pgd_g": "PGD G-projection"}
+METHOD_COLORS = {"alg1": "#0072B2", "alg2": "#0072B2", "pgd": "#D55E00", "pgd_g": "#AA4499"}
 METRICS = ("amplitude_mse", "loss", "pg_residual", "rms_change")
 LABELS = ("Mean amplitude MSE", "Mean likelihood", "Mean PG residual", "Mean RMS iterate change")
 
@@ -255,24 +256,37 @@ def plot_calibration(result):
     return figures
 
 
-def plot_mean(results):
-    """Plot the tall/fat evaluation means directly on two shared-scale panels."""
+def plot_mean(results, *, average_starts=False):
+    """Plot evaluation means by start, or one arithmetic-mean curve per method."""
     fig, axes = plt.subplots(1, 2, figsize=(11.8, 6), sharey=True)
-    fig.subplots_adjust(left=.075, right=.98, bottom=.33, top=.82, wspace=.16)
+    fig.subplots_adjust(left=.075, right=.98, bottom=.14 if average_starts else .33, top=.82, wspace=.16)
     for ax, regime in zip(axes, ("tall", "fat")):
         result = results[regime]
         settings, means = result["settings"], result["means"]
         config = settings["configuration"]
-        for (method, alpha, start), values in means.items():
-            line, = ax.plot(np.arange(len(values)), values[:, 0], color=COLORS[start], linestyle=STYLES[method])
-            line.set_gid(f"{regime}|{method}|{start}|amplitude_mse")
+        if average_starts:
+            pairs = dict.fromkeys((method, alpha) for method, alpha, _ in means)
+            for method, alpha in pairs:
+                values = np.mean([means[(method, alpha, start)][:, 0]
+                                  for start in config["initializations"]], axis=0)
+                line, = ax.plot(np.arange(len(values)), values, color=METHOD_COLORS[method],
+                                linestyle=STYLES[method], label=METHOD_LABELS[method])
+                line.set_gid(f"{regime}|{method}|mean|amplitude_mse")
+            ax.legend(frameon=False)
+        else:
+            for (method, alpha, start), values in means.items():
+                line, = ax.plot(np.arange(len(values)), values[:, 0], color=COLORS[start], linestyle=STYLES[method])
+                line.set_gid(f"{regime}|{method}|{start}|amplitude_mse")
+        title = f"{regime.capitalize()} — {settings['datasets']} datasets"
+        if average_starts:
+            title += f" × {len(config['initializations'])} starts"
         ax.set(xlabel="Update", yscale="log", xlim=(0, config["evaluation"]["updates"]),
-               title=f"{regime.capitalize()} — {settings['datasets']} datasets\n"
-                     f"n={config['n']}, m={config['m']}; PGD alpha={settings['selected_alpha']:g}")
+               title=title + f"\nn={config['n']}, m={config['m']}; PGD alpha={settings['selected_alpha']:g}")
         ax.grid(axis="y", which="major", color="#dddddd", linewidth=.6)
         ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel("Mean amplitude MSE")
-    add_legends(fig, [result["means"] for result in results.values()])
+    if not average_starts:
+        add_legends(fig, [result["means"] for result in results.values()])
     return fig
 
 
@@ -322,6 +336,7 @@ def main():
             save_array_figure(plot_calibration_means(results), output, "final_mse_vs_alpha_mean")
     else:
         save_array_figure(plot_mean(results), output, "optimization_mean")
+        save_array_figure(plot_mean(results, average_starts=True), output, "optimization_mean_over_starts")
     print(f"Saved figures to {output}")
 
 
