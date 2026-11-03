@@ -1,7 +1,6 @@
 """Paper-normalized Gaussian likelihood and its squared-amplitude gradient."""
 
-import numpy as np
-from scipy.linalg import solve_triangular
+from sim.backend import xp as np, solve_triangular
 
 
 def loss_and_grad(s, A, y, sigma_z2):
@@ -17,7 +16,7 @@ def loss_and_grad(s, A, y, sigma_z2):
     y = np.asarray(y, dtype=np.float64)
     L, m, n = A.shape
     noise_covariance = sigma_z2 * np.eye(m, dtype=np.float64)
-    loss = np.float64(0.0)
+    loss = np.zeros((), dtype=np.float64)
     gradient = np.zeros(n, dtype=np.float64)
 
     for sensing, observation in zip(A, y):
@@ -59,7 +58,7 @@ def prepare_tall_likelihood(A, y, sigma_z2):
     u = np.empty((L, n), dtype=np.float64)
     B = np.empty((L, n, n), dtype=np.float64)
     identity = np.eye(n, dtype=np.float64)
-    constant = np.float64(0.0)
+    constant = np.zeros((), dtype=np.float64)
     for ell, (sensing, observation) in enumerate(zip(A, y)):
         U, R = np.linalg.qr(sensing, mode="reduced")  # U: (m,n), R: (n,n).
         projected_y = U.T @ observation                # (n,).
@@ -91,7 +90,7 @@ def tall_loss_and_grad(s, prepared):
     L, n = u.shape
     identity = np.eye(n, dtype=np.float64)
     diagonal = np.diag_indices(n)
-    loss = np.float64(0.0)
+    loss = np.zeros((), dtype=np.float64)
     gradient = np.zeros(n, dtype=np.float64)
     for observation, noise in zip(u, B):
         covariance = noise.copy()                     # C: (n,n).

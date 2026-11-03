@@ -12,6 +12,7 @@ import numpy as np
 import yaml
 
 from sim.data import generate_dataset
+from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
 from sim.likelihood import prepare_tall_likelihood
 from threadpoolctl import threadpool_info, threadpool_limits
@@ -78,6 +79,8 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
             method=identifiers["method"], alpha=identifiers["alpha"],
             prepared_tall=prepared_tall,
         )
+        # Copy completed histories once; this also waits for CUDA work to finish.
+        trace = {name: to_numpy(values) for name, values in trace.items()}
     except (np.linalg.LinAlgError, FloatingPointError, ValueError, RuntimeError) as exc:
         # Retain numerical failures; do not retry or change the algorithm.
         trace = {"s": np.empty((0, config["n"])), "loss": np.empty(0),
@@ -152,7 +155,7 @@ def dataset_settings(config, run_id, phase, index, repeat, alpha, calibration_ru
         seed_entropy=[config["seed"], repeat],
         stream_seeds={name: dict(spawn_key=list(child.spawn_key), state_uint32=child.generate_state(4).tolist())
                       for name, child in zip(stream_names, children)},
-        runtime=dict(pid=os.getpid(), requested_cpus=cpus,
+        runtime=dict(pid=os.getpid(), requested_cpus=cpus, device="gpu" if GPU else "cpu",
                      affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                      loaded_thread_pools=threadpool_info(), active_threads=None,
                      note="Pool sizes are configured limits; active threads are not measured.",
@@ -276,13 +279,19 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             np.savez_compressed(dataset_file, x_star=truth,
                                 initializations=np.stack([starts[initialization] for initialization in config["initializations"]]))
 
+        # Transfer once per dataset, reusing device arrays across trajectories.
+        A, y = xp.asarray(A), xp.asarray(y)
+        starts = {name: xp.asarray(value) for name, value in starts.items()}
+
         # Share the exact tall reduction across all methods, alphas and starts.
         prepared = None
         if config["regime"] == "tall":
             prepared = prepare_tall_likelihood(A, y, config["sigma_z2"])
-            for array in prepared[:2]:
-                array.flags.writeable = False
-        A.flags.writeable = y.flags.writeable = False
+            if not GPU:
+                for array in prepared[:2]:
+                    array.flags.writeable = False
+        if not GPU:
+            A.flags.writeable = y.flags.writeable = False
 
         # Run sequentially and flush each completed trajectory before moving on.
         mode = "a" if resuming else "w"

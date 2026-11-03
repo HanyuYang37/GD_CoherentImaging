@@ -1,6 +1,6 @@
 """Paper updates and fixed-step baselines for the block signal class."""
 
-import numpy as np
+from sim.backend import xp as np
 
 from sim.likelihood import loss_and_grad, tall_loss_and_grad
 from sim.projections import project_euclidean, project_g
