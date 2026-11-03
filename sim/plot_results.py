@@ -1,4 +1,4 @@
-"""Average saved Ginsburg CSV results and plot calibration/evaluation means."""
+"""Aggregate saved experiments and plot optimization or statistical-error curves."""
 
 import argparse
 import csv
@@ -10,6 +10,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
+
+from sim.experiments import statistical_config, statistical_directory, write_csv
 
 
 COLORS = {"lower": "#0072B2", "upper": "#D55E00",
@@ -303,15 +305,96 @@ def save_array_figure(fig, output, name):
     plt.close(fig)
 
 
+def aggregate_statistical(config, root, run_id):
+    """Mean MSE and standard error across repeats, separately for every start."""
+    grouped = {(L, name): [] for L in config["looks"] for name in config["initializations"]}
+    base = statistical_directory(config, root, run_id)
+    expected = len(grouped)
+    for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
+        leaf = base / f"repeat_{repeat:03d}"
+        settings = json.loads((leaf / "settings.json").read_text())
+        if (settings["configuration"] != statistical_config(config)
+                or settings["repeat"] != repeat or settings["run_id"] != run_id):
+            raise ValueError("Mixed experiment settings")
+        outcome = json.loads((leaf / "outcome.json").read_text())
+        if outcome["status"] != "completed" or outcome["completed"] != expected:
+            raise ValueError(f"Incomplete repeat: {repeat}")
+        with (leaf / "summary.csv").open() as handle:
+            rows = list(csv.DictReader(handle))
+        seen = set()
+        for row in rows:
+            key = int(row["L"]), row["initialization"]
+            if key not in grouped or key in seen or int(row["repeat"]) != repeat:
+                raise ValueError("Unexpected or duplicate summary row")
+            seen.add(key)
+            grouped[key].append(row)
+        if seen != set(grouped):
+            raise ValueError(f"Missing sweep points in repeat {repeat}")
+
+    means = []
+    for (L, name), rows in grouped.items():
+        values = np.array([float(row["amplitude_mse"]) for row in rows])
+        means.append(dict(L=L, initialization=name, repeats=len(rows),
+                          mean_amplitude_mse=float(values.mean()),
+                          se_amplitude_mse=float(values.std(ddof=1) / np.sqrt(len(values))) if len(values) > 1 else 0.0,
+                          mean_updates=float(np.mean([int(row["updates"]) for row in rows])),
+                          cap_count=sum(row["stop_reason"] == "max_updates" for row in rows),
+                          max_pg_residual=max(float(row["pg_residual"]) for row in rows)))
+    return means
+
+
+def plot_statistical(config, root, run_id, output=None):
+    means = aggregate_statistical(config, root, run_id)
+    default = statistical_directory(config, root, run_id) / "figures" / f"repeats_{config['repeats']:03d}"
+    output = Path(output) if output else default
+    output.mkdir(parents=True, exist_ok=True)
+    write_csv(output / "mean_mse.csv", means)
+    fig, ax = plt.subplots(figsize=(7.2, 4.8))
+    for name, style, marker in zip(config["initializations"], ("-", "--", "-.", ":"), ("o", "s", "^", "D")):
+        rows = [row for row in means if row["initialization"] == name]
+        looks = np.array([row["L"] for row in rows])
+        mse = np.array([row["mean_amplitude_mse"] for row in rows])
+        se = np.array([row["se_amplitude_mse"] for row in rows])
+        ax.loglog(looks, mse, color=COLORS[name], linestyle=style, marker=marker,
+                  markersize=3.5, markevery=3, label=name.capitalize())
+        ax.fill_between(looks, mse - se, mse + se, color=COLORS[name], alpha=.10)
+    caps = sum(row["cap_count"] for row in means)
+    total = config["repeats"] * len(config["looks"]) * len(config["initializations"])
+    ax.set(xlabel="Number of looks L", ylabel="Mean amplitude MSE",
+           title=f"{config['regime'].capitalize()} · {config['sensing_mode']} A · "
+                 f"{METHOD_LABELS[config['paper_method']]}\n"
+                 f"{config['repeats']} repeats; bands ±1 SE; iteration cap: {caps}/{total}")
+    ax.grid(True, which="both", alpha=.2)
+    ax.legend(title="Initialization")
+    fig.tight_layout()
+    save_array_figure(fig, output, "mse_by_L")
+    return output
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, default=Path("results/ginsburg"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--run-id")
-    parser.add_argument("--phase", choices=("calibration", "evaluation"), default="evaluation")
+    parser.add_argument("--phase", choices=("calibration", "evaluation", "statistical"), default="evaluation")
     parser.add_argument("--regime", choices=("tall", "fat", "both"), default="both")
+    parser.add_argument("--repeats", type=int, default=10, help="Statistical repeats to aggregate")
+    parser.add_argument("--sensing-mode", choices=("fixed", "varying"), default="fixed")
     parser.add_argument("--historical", action="store_true")
     args = parser.parse_args()
+    if args.phase == "statistical":
+        if not args.run_id or args.historical:
+            parser.error("Statistical plots require --run-id and saved experiment results")
+        regimes = ("tall", "fat") if args.regime == "both" else (args.regime,)
+        for regime in regimes:
+            base = args.results / args.run_id / "statistical" / regime / args.sensing_mode
+            settings = sorted(base.glob("repeat_*/settings.json"))
+            if not settings:
+                raise FileNotFoundError(f"No statistical results in {base}")
+            config = json.loads(settings[0].read_text())["configuration"]
+            config["repeats"] = args.repeats
+            output = args.output / regime if args.output else None
+            print(plot_statistical(config, args.results, args.run_id, output))
+        return
     if args.historical:
         if args.phase != "evaluation" or args.regime != "both":
             parser.error("Historical reading supports the two-panel evaluation figure")

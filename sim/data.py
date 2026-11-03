@@ -17,25 +17,34 @@ def sample_signal(x_min, x_max, n, k, rng):
 
 
 def generate_observations(
-    x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng
+    x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng,
+    *, sensing_mode="varying",
 ):
     """Return float64 A (L,m,n), y (L,m) for a supplied truth x_star (n,).
 
+    Fixed sensing returns one A (m,n); varying sensing returns A (L,m,n).
     Assume positive integer m, L, a finite positive truth of shape (n,),
     and finite sigma_z2 > 0. Pass three independent NumPy generators.
     """
     x_star = np.asarray(x_star, dtype=np.float64)
     n = x_star.size
-    A = sensing_rng.standard_normal((L, m, n), dtype=np.float64)
+    if sensing_mode not in ("fixed", "varying"):
+        raise ValueError("sensing_mode must be fixed or varying")
+    shape = (m, n) if sensing_mode == "fixed" else (L, m, n)
+    A = sensing_rng.standard_normal(shape, dtype=np.float64)
     w = speckle_rng.standard_normal((L, n), dtype=np.float64)
     z = np.sqrt(sigma_z2) * noise_rng.standard_normal((L, m), dtype=np.float64)
-    y = np.empty((L, m), dtype=np.float64)
-    for ell in range(L):
-        y[ell] = A[ell] @ (x_star * w[ell]) + z[ell]
+    if sensing_mode == "fixed":
+        y = (w * x_star) @ A.T + z
+    else:
+        y = np.empty((L, m), dtype=np.float64)
+        for ell in range(L):
+            y[ell] = A[ell] @ (x_star * w[ell]) + z[ell]
     return A, y
 
 
-def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0):
+def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0,
+                     *, sensing_mode="varying"):
     """Return float64 x_star (n,), A (L,m,n), y (L,m) for one repeat.
 
     seed and repeat_index are nonnegative integers. Four separate streams
@@ -47,6 +56,7 @@ def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0):
     )
     x_star = sample_signal(x_min, x_max, n, k, signal_rng)
     A, y = generate_observations(
-        x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng
+        x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng,
+        sensing_mode=sensing_mode,
     )
     return x_star, A, y

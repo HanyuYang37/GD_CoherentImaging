@@ -1,4 +1,4 @@
-"""Dataset-level Ginsburg calibration and evaluation with manual alpha selection."""
+"""Ginsburg calibration, optimization evaluation, and statistical-error experiments."""
 
 import argparse
 import csv
@@ -14,7 +14,7 @@ import yaml
 from sim.data import generate_dataset
 from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
-from sim.likelihood import prepare_tall_likelihood
+from sim.likelihood import prepare_tall_likelihood, prefix_likelihoods
 from threadpoolctl import threadpool_info, threadpool_limits
 
 
@@ -91,7 +91,7 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     status = "failed" if error else ("completed" if finite else "nonfinite")
     metrics = trajectory_metrics(trace, x_star, config["x_min"]**2, config["x_max"]**2)
     trace_file = f"trajectories/{identifiers['trajectory']}.npz"
-    np.savez_compressed(output / trace_file, s=trace["s"])
+    save_npz(output / trace_file, s=trace["s"])
     for t in range(len(trace["s"])):
         row = {**identifiers, "iteration": t}
         row.update({name: float(values[t]) for name, values in metrics.items()})
@@ -112,8 +112,13 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
 
 
 def load_config(path):
-    """Expand the Ginsburg YAML's dataset ranges and geometric alpha grid."""
+    """Load statistical settings or expand calibration/evaluation ranges and alphas."""
     config = yaml.safe_load(Path(path).read_text())
+    if "looks" in config:
+        looks = config["looks"]
+        if not looks or looks != sorted(set(looks)) or looks[0] < 1:
+            raise ValueError("looks must contain ascending distinct positive integers")
+        return config
     for phase in ("calibration", "evaluation"):
         stage = config[phase]
         stage["repeat_indices"] = list(range(stage["repeat_start"], stage["repeat_start"] + stage["datasets"]))
@@ -215,6 +220,9 @@ def resume_trajectories(output, expected, updates):
 def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_run=None,
                 include_pgd_g=False, resume=False):
     """Generate one dataset, prepare once, and record its unfinished trajectories."""
+    if phase == "statistical":
+        output = run_statistical_dataset(config, root, run_id, index, resume=resume)
+        return json.loads((output / "outcome.json").read_text())
     # Identify the dataset and the manually specified workload before creating output.
     pairs = trajectory_pairs(config, phase, alpha, include_pgd_g)
     repeats = config[phase]["repeat_indices"]
@@ -251,9 +259,7 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         outcome["resume"] = {"started_at_utc": settings["started_at_utc"], "runtime": settings["runtime"]}
 
     def checkpoint():
-        temporary = output / "outcome.json.tmp"
-        temporary.write_text(json.dumps(outcome, indent=2) + "\n")
-        temporary.replace(output / "outcome.json")
+        write_outcome(output, **outcome)
 
     if completed == expected:
         outcome["status"] = "completed"
@@ -327,19 +333,157 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
     return outcome
 
 
+def statistical_config(config):
+    """Repeat count may grow from the pilot to the full run without changing data."""
+    return {key: value for key, value in config.items() if key != "repeats"}
+
+
+def statistical_directory(config, root, run_id):
+    return phase_path(root, run_id, "statistical", config["regime"]) / config["sensing_mode"]
+
+
+def save_npz(path, **arrays):
+    """Publish a complete NPZ only after the write finishes."""
+    temporary = path.with_suffix(".npz.tmp")
+    with temporary.open("wb") as handle:
+        np.savez_compressed(handle, **arrays)
+    temporary.replace(path)
+
+
+def write_csv(path, rows):
+    temporary = path.with_suffix(".csv.tmp")
+    with temporary.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(path)
+
+
+def relative_changes(states):
+    amplitude = np.sqrt(states)
+    changes = np.full(len(states), np.nan, dtype=np.float64)
+    changes[1:] = (np.linalg.norm(np.diff(amplitude, axis=0), axis=1)
+                   / np.linalg.norm(amplitude[:-1], axis=1))
+    return changes
+
+
+def solve_trajectory(config, s0, A, y, truth, evaluate):
+    """Solve from one start, then compute stopping and statistical diagnostics."""
+    trace = run_pgd(
+        s0, A, y, sigma_z2=config["sigma_z2"], k=config["k"],
+        x_min=config["x_min"], x_max=config["x_max"],
+        T=config["max_updates"], method=config["paper_method"],
+        loss_grad=evaluate, stop_rtol=config["stop_rtol"],
+        stop_patience=config["stop_patience"],
+    )
+    trace = {key: to_numpy(value) for key, value in trace.items()}
+    if not all(np.isfinite(value).all() for value in trace.values()):
+        raise FloatingPointError("Nonfinite trajectory")
+    changes = relative_changes(trace["s"])
+    patience = config["stop_patience"]
+    converged = len(changes) > patience and np.all(changes[-patience:] <= config["stop_rtol"])
+    trace.update(
+        relative_amplitude_change=changes,
+        amplitude_mse=np.mean((np.sqrt(trace["s"]) - truth)**2, axis=1),
+        stop_reason="relative_change" if converged else "max_updates",
+    )
+    return trace
+
+
+def summarize_trace(path, repeat, L, initialization):
+    with np.load(path) as trace:
+        return dict(repeat=repeat, L=L, initialization=initialization,
+                    updates=len(trace["s"]) - 1, stop_reason=str(trace["stop_reason"]),
+                    amplitude_mse=float(trace["amplitude_mse"][-1]),
+                    loss=float(trace["loss"][-1]), pg_residual=float(trace["pg_residual"][-1]),
+                    relative_amplitude_change=float(trace["relative_amplitude_change"][-1]),
+                    trace_file=f"trajectories/{path.name}")
+
+
+def write_outcome(output, status, completed, expected, **details):
+    temporary = output / "outcome.json.tmp"
+    temporary.write_text(json.dumps(dict(status=status, completed=completed,
+                                         expected=expected, **details), indent=2) + "\n")
+    temporary.replace(output / "outcome.json")
+
+
+def run_statistical_dataset(config, root, run_id, index, *, resume=False):
+    """Generate L_max once, reuse prefixes/preparation, checkpoint each trajectory."""
+    if not 0 <= index < config["repeats"]:
+        raise ValueError("Repeat index outside the requested repeat count")
+    repeat = config["repeat_start"] + index
+    output = statistical_directory(config, root, run_id) / f"repeat_{repeat:03d}"
+    identity = dict(configuration=statistical_config(config), repeat=repeat, run_id=run_id)
+    if resume and output.exists():
+        saved = json.loads((output / "settings.json").read_text())
+        if any(saved[key] != value for key, value in identity.items()):
+            raise ValueError("Resume requires the original experiment settings")
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        (output / "trajectories").mkdir()
+        settings = dict(identity, device="gpu" if GPU else "cpu",
+                        seed_entropy=[config["seed"], repeat],
+                        slurm={key: value for key, value in os.environ.items() if key.startswith("SLURM_")})
+        (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+
+    paths = {(L, name): output / "trajectories" / f"L_{L:04d}_{name}.npz"
+             for L in config["looks"] for name in config["initializations"]}
+    completed = sum(path.exists() for path in paths.values())
+    if completed == len(paths) and (output / "summary.csv").exists():
+        write_outcome(output, "completed", completed, len(paths))
+        return output
+    write_outcome(output, "running", completed, len(paths))
+    try:
+        truth, A, y = generate_dataset(
+            **{key: config[key] for key in ("x_min", "x_max", "n", "m", "k", "sigma_z2", "seed")},
+            L=max(config["looks"]), repeat_index=repeat, sensing_mode=config["sensing_mode"],
+        )
+        starts = make_initializations(config, repeat)
+        if not (output / "dataset.npz").exists():
+            save_npz(output / "dataset.npz", x_star=truth,
+                     initializations=np.stack([starts[name] for name in config["initializations"]]))
+        A, y = xp.asarray(A), xp.asarray(y)
+        starts = {name: xp.asarray(value) for name, value in starts.items()}
+
+        for L, evaluate in prefix_likelihoods(A, y, config["sigma_z2"], config["k"], config["looks"]):
+            for name in config["initializations"]:
+                path = paths[L, name]
+                if path.exists():
+                    continue
+                trace = solve_trajectory(config, starts[name], A, y, truth, evaluate)
+                save_npz(path, **trace)
+                completed += 1
+                write_outcome(output, "running", completed, len(paths))
+                print(f"{config['regime']} repeat={repeat} L={L} {name}: "
+                      f"{len(trace['s']) - 1} updates, {trace['stop_reason']}", flush=True)
+
+        rows = [summarize_trace(path, repeat, L, name) for (L, name), path in paths.items()]
+        write_csv(output / "summary.csv", rows)
+    except Exception as exc:
+        write_outcome(output, "failed", completed, len(paths), error=f"{type(exc).__name__}: {exc}")
+        raise
+    write_outcome(output, "completed", completed, len(paths))
+    return output
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     parser.add_argument("--output", type=Path, default=Path("results/ginsburg"))
-    parser.add_argument("--phase", choices=("calibration", "evaluation"), required=True)
+    parser.add_argument("--phase", choices=("calibration", "evaluation", "statistical"), required=True)
     parser.add_argument("--dataset-index", type=int, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
+    parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--calibration-run")
     parser.add_argument("--include-pgd-g", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.repeats is not None:
+        config["repeats"] = args.repeats
+    if args.sensing_mode is not None:
+        config["sensing_mode"] = args.sensing_mode
     cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
     with threadpool_limits(limits=cpus):
         outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,

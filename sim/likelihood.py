@@ -1,5 +1,7 @@
 """Paper-normalized Gaussian likelihood and its squared-amplitude gradient."""
 
+from functools import partial
+
 from sim.backend import xp as np, solve_triangular
 
 
@@ -31,13 +33,15 @@ def loss_and_grad(s, A, y, sigma_z2):
     return loss / L, gradient / L
 
 
-def prepare_tall_likelihood(A, y, sigma_z2):
+def prepare_tall_likelihood(A, y, sigma_z2, *, return_offsets=False):
     """Prepare (u, B, constant) once for fixed tall data, using thin QR.
 
     Assume float64-compatible A (L,m,n), y (L,m), m >= n, full column
     rank for each look, and sigma_z2 > 0. Return float64 u (L,n),
     B (L,n,n), and a scalar constant; no truth or candidate s is used.
     Reuse this tuple across iterations, starts, and stepsizes for this dataset.
+    With return_offsets=True, return the per-look constants instead of their
+    average, allowing exact prefix likelihoods without repeating QR work.
 
     Proof of the exact reduction: with A = U R, U.T U = I, and
     C = diag(s) + sigma_z2 R^{-1} R^{-T},
@@ -58,7 +62,7 @@ def prepare_tall_likelihood(A, y, sigma_z2):
     u = np.empty((L, n), dtype=np.float64)
     B = np.empty((L, n, n), dtype=np.float64)
     identity = np.eye(n, dtype=np.float64)
-    constant = np.zeros((), dtype=np.float64)
+    offsets = np.empty(L, dtype=np.float64)
     for ell, (sensing, observation) in enumerate(zip(A, y)):
         U, R = np.linalg.qr(sensing, mode="reduced")  # U: (m,n), R: (n,n).
         projected_y = U.T @ observation                # (n,).
@@ -66,11 +70,11 @@ def prepare_tall_likelihood(A, y, sigma_z2):
         inverse_R = solve_triangular(R, identity, lower=False)
         B[ell] = sigma_z2 * (inverse_R @ inverse_R.T)
         residual = observation - U @ projected_y       # (m,), no complement needed.
-        constant += (2.0 * np.log(np.abs(np.diag(R))).sum()
+        offsets[ell] = (2.0 * np.log(np.abs(np.diag(R))).sum()
                      + (m - n) * np.log(sigma_z2)
                      + residual @ residual / sigma_z2)
 
-    return u, B, constant / L
+    return u, B, offsets if return_offsets else offsets.mean()
 
 
 def tall_loss_and_grad(s, prepared):
@@ -103,3 +107,88 @@ def tall_loss_and_grad(s, prepared):
         gradient += np.sum(inverse_chol**2, axis=0) - solved_u**2
 
     return loss / L + constant, gradient / L
+
+
+def covariance_terms(covariance, moment):
+    """Return F, Q, Q S from one Cholesky factorization; Q = covariance^{-1}."""
+    chol = np.linalg.cholesky(covariance)
+    inverse_chol = solve_triangular(chol, np.eye(len(chol)), lower=True)
+    precision = inverse_chol.T @ inverse_chol
+    loss = 2 * np.log(np.diag(chol)).sum() + np.sum(precision * moment.T)
+    return loss, precision, precision @ moment
+
+
+def fixed_tall_loss_and_grad(s, *, noise, moment, constant):
+    covariance = noise.copy()
+    covariance[np.diag_indices(s.size)] += s
+    loss, precision, product = covariance_terms(covariance, moment)
+    # Only the diagonal of Q S Q is needed, avoiding a second dense product.
+    gradient = np.diag(precision) - np.sum(product * precision.T, axis=1)
+    return loss + constant, gradient
+
+
+def fixed_fat_loss_and_grad(s, *, kernels, sizes, starts, sigma_z2, moment, constant):
+    """Return F and block-averaged ambient gradient for feasible block states.
+
+    Block derivatives are traces against cached A_j A_j.T. Dividing by block
+    sizes preserves all four projected updates and their PG residuals exactly.
+    """
+    covariance = np.tensordot(s[starts], kernels, axes=1)
+    covariance[np.diag_indices(covariance.shape[0])] += sigma_z2
+    loss, precision, product = covariance_terms(covariance, moment)
+    score = precision - product @ precision
+    block_gradient = np.einsum("ij,kji->k", score, kernels) / np.asarray(sizes)
+    return loss + constant, np.repeat(block_gradient, sizes)
+
+
+def prepare_fixed_likelihood(A, y, sigma_z2, k):
+    """Prepare shared A once; return samples, per-look offsets and evaluator."""
+    m, n = A.shape
+    if m >= n:
+        U, R = np.linalg.qr(A, mode="reduced")
+        projected = y @ U
+        samples = solve_triangular(R, projected.T, lower=False).T
+        inverse_R = solve_triangular(R, np.eye(n), lower=False)
+        noise = sigma_z2 * (inverse_R @ inverse_R.T)
+        residual = y - projected @ U.T
+        offsets = (2 * np.log(np.abs(np.diag(R))).sum()
+                   + (m - n) * np.log(sigma_z2)
+                   + np.sum(residual**2, axis=1) / sigma_z2)
+        return samples, offsets, partial(fixed_tall_loss_and_grad, noise=noise)
+
+    blocks = np.array_split(A, k, axis=1)
+    sizes = [block.shape[1] for block in blocks]
+    starts = np.asarray([sum(sizes[:j]) for j in range(k)])
+    kernels = np.stack([block @ block.T for block in blocks])
+    evaluate = partial(fixed_fat_loss_and_grad, kernels=kernels, sizes=sizes,
+                       starts=starts, sigma_z2=sigma_z2)
+    return y, np.zeros(len(y), dtype=np.float64), evaluate
+
+
+def prefix_likelihoods(A, y, sigma_z2, k, looks):
+    """Yield (L, loss_grad) for ascending nested prefixes, sharing preparation.
+
+    Fixed A has shape (m,n); varying A has shape (L_max,m,n). In fixed mode,
+    update the uncentered second moment only with newly added observations.
+    """
+    if A.ndim == 2:
+        samples, offsets, evaluate = prepare_fixed_likelihood(A, y, sigma_z2, k)
+        moment_sum = np.zeros((samples.shape[1], samples.shape[1]), dtype=np.float64)
+        offset_sum = np.cumsum(offsets)
+        previous = 0
+        for L in looks:
+            chunk = samples[previous:L]
+            moment_sum += chunk.T @ chunk
+            yield L, partial(evaluate, moment=moment_sum / L, constant=offset_sum[L - 1] / L)
+            previous = L
+        return
+
+    if A.shape[1] >= A.shape[2]:
+        u, noise, offsets = prepare_tall_likelihood(A, y, sigma_z2, return_offsets=True)
+        offset_sum = np.cumsum(offsets)
+        for L in looks:
+            prepared = (u[:L], noise[:L], offset_sum[L - 1] / L)
+            yield L, partial(tall_loss_and_grad, prepared=prepared)
+    else:
+        for L in looks:
+            yield L, partial(loss_and_grad, A=A[:L], y=y[:L], sigma_z2=sigma_z2)
