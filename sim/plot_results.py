@@ -349,23 +349,23 @@ def plot_statistical(config, root, run_id, output=None):
     output = Path(output) if output else default
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "mean_mse.csv", means)
+    averaged = []
+    for L in config["looks"]:
+        values = [row["mean_amplitude_mse"] for row in means if row["L"] == L]
+        averaged.append(dict(L=L, mean_amplitude_mse=float(np.mean(values))))
+    write_csv(output / "mean_mse_over_starts.csv", averaged)
     fig, ax = plt.subplots(figsize=(7.2, 4.8))
-    for name, style, marker in zip(config["initializations"], ("-", "--", "-.", ":"), ("o", "s", "^", "D")):
-        rows = [row for row in means if row["initialization"] == name]
-        looks = np.array([row["L"] for row in rows])
-        mse = np.array([row["mean_amplitude_mse"] for row in rows])
-        se = np.array([row["se_amplitude_mse"] for row in rows])
-        ax.loglog(looks, mse, color=COLORS[name], linestyle=style, marker=marker,
-                  markersize=3.5, markevery=3, label=name.capitalize())
-        ax.fill_between(looks, mse - se, mse + se, color=COLORS[name], alpha=.10)
-    caps = sum(row["cap_count"] for row in means)
-    total = config["repeats"] * len(config["looks"]) * len(config["initializations"])
+    looks = [row["L"] for row in averaged]
+    mse = [row["mean_amplitude_mse"] for row in averaged]
+    ax.loglog(looks, mse, color=METHOD_COLORS[config["paper_method"]], marker="o",
+              markersize=3.5, label=f"Mean over {len(config['initializations'])} initializations")
     ax.set(xlabel="Number of looks L", ylabel="Mean amplitude MSE",
            title=f"{config['regime'].capitalize()} · {config['sensing_mode']} A · "
                  f"{METHOD_LABELS[config['paper_method']]}\n"
-                 f"{config['repeats']} repeats; bands ±1 SE; iteration cap: {caps}/{total}")
+                 rf"$n={config['n']},\ m={config['m']},\ k={config['k']},\ "
+                 rf"\sigma_z^2={config['sigma_z2']:g}$; {config['repeats']} repeats")
     ax.grid(True, which="both", alpha=.2)
-    ax.legend(title="Initialization")
+    ax.legend(frameon=False)
     fig.tight_layout()
     save_array_figure(fig, output, "mse_by_L")
     return output
