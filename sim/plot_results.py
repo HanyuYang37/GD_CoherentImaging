@@ -9,9 +9,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.ticker import LogLocator, NullFormatter, StrMethodFormatter
 import numpy as np
 
-from sim.experiments import statistical_config, statistical_directory, write_csv
+from sim.experiments import statistical_config, statistical_directory, statistical_grid, write_csv
 
 
 COLORS = {"lower": "#0072B2", "upper": "#D55E00",
@@ -307,7 +308,8 @@ def save_array_figure(fig, output, name):
 
 def aggregate_statistical(config, root, run_id):
     """Mean MSE and standard error across repeats, separately for every start."""
-    grouped = {(L, name): [] for L in config["looks"] for name in config["initializations"]}
+    axis, values = statistical_grid(config)
+    grouped = {(value, name): [] for value in values for name in config["initializations"]}
     base = statistical_directory(config, root, run_id)
     expected = len(grouped)
     for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
@@ -323,7 +325,7 @@ def aggregate_statistical(config, root, run_id):
             rows = list(csv.DictReader(handle))
         seen = set()
         for row in rows:
-            key = int(row["L"]), row["initialization"]
+            key = int(row[axis]), row["initialization"]
             if key not in grouped or key in seen or int(row["repeat"]) != repeat:
                 raise ValueError("Unexpected or duplicate summary row")
             seen.add(key)
@@ -332,9 +334,9 @@ def aggregate_statistical(config, root, run_id):
             raise ValueError(f"Missing sweep points in repeat {repeat}")
 
     means = []
-    for (L, name), rows in grouped.items():
+    for (value, name), rows in grouped.items():
         values = np.array([float(row["amplitude_mse"]) for row in rows])
-        means.append(dict(L=L, initialization=name, repeats=len(rows),
+        means.append(dict(**{axis: value}, initialization=name, repeats=len(rows),
                           mean_amplitude_mse=float(values.mean()),
                           se_amplitude_mse=float(values.std(ddof=1) / np.sqrt(len(values))) if len(values) > 1 else 0.0,
                           mean_updates=float(np.mean([int(row["updates"]) for row in rows])),
@@ -343,32 +345,58 @@ def aggregate_statistical(config, root, run_id):
     return means
 
 
-def plot_statistical(config, root, run_id, output=None):
+def plot_statistical(config, root, run_id, output=None, *, ax=None):
     means = aggregate_statistical(config, root, run_id)
+    axis, values = statistical_grid(config)
     default = statistical_directory(config, root, run_id) / "figures" / f"repeats_{config['repeats']:03d}"
     output = Path(output) if output else default
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "mean_mse.csv", means)
     averaged = []
-    for L in config["looks"]:
-        values = [row["mean_amplitude_mse"] for row in means if row["L"] == L]
-        averaged.append(dict(L=L, mean_amplitude_mse=float(np.mean(values))))
+    for value in values:
+        errors = [row["mean_amplitude_mse"] for row in means if row[axis] == value]
+        averaged.append(dict(**{axis: value}, mean_amplitude_mse=float(np.mean(errors))))
     write_csv(output / "mean_mse_over_starts.csv", averaged)
-    fig, ax = plt.subplots(figsize=(7.2, 4.8))
-    looks = [row["L"] for row in averaged]
-    mse = [row["mean_amplitude_mse"] for row in averaged]
-    ax.loglog(looks, mse, color=METHOD_COLORS[config["paper_method"]], marker="o",
-              markersize=3.5, label=f"Mean over {len(config['initializations'])} initializations")
-    ax.set(xlabel="Number of looks L", ylabel="Mean amplitude MSE",
-           title=f"{config['regime'].capitalize()} · {config['sensing_mode']} A · "
-                 f"{METHOD_LABELS[config['paper_method']]}\n"
-                 rf"$n={config['n']},\ m={config['m']},\ k={config['k']},\ "
+    standalone = ax is None
+    if standalone:
+        fig, ax = plt.subplots(figsize=(7.2, 4.8))
+    ax.loglog(values, [row["mean_amplitude_mse"] for row in averaged],
+              color=METHOD_COLORS[config["paper_method"]], marker="o", markersize=3.5,
+              label=f"Mean over {len(config['initializations'])} initializations")
+    fixed_dimension = rf"m={config['m']}" if axis == "L" else rf"L={config['L']}"
+    title = METHOD_LABELS[config['paper_method']]
+    if axis == "L":
+        title = f"{config['regime'].capitalize()} · " + title
+    ax.set(xlabel="Number of looks L" if axis == "L" else "Number of measurements m",
+           ylabel="Mean amplitude MSE",
+           title=f"{title} · {config['sensing_mode']} A\n"
+                 rf"$n={config['n']},\ {fixed_dimension},\ k={config['k']},\ "
                  rf"\sigma_z^2={config['sigma_z2']:g}$; {config['repeats']} repeats")
+    if axis == "m":
+        ax.axvline(config["n"], color="gray", linestyle=":", linewidth=1, label="$m=n$")
+        ax.xaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+        ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
+        ax.xaxis.set_minor_formatter(NullFormatter())
     ax.grid(True, which="both", alpha=.2)
     ax.legend(frameon=False)
-    fig.tight_layout()
-    save_array_figure(fig, output, "mse_by_L")
+    if standalone:
+        fig.tight_layout()
+        save_array_figure(fig, output, f"mse_by_{axis}")
     return output
+
+
+def plot_measurement_panels(configs, root, run_id, output=None):
+    config = configs[0]
+    default = (Path(root) / run_id / "statistical" / "figures" / config["sensing_mode"]
+               / f"repeats_{config['repeats']:03d}")
+    output = Path(output) if output else default
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5), sharey=True)
+    for ax, config in zip(axes, configs):
+        plot_statistical(config, root, run_id, output / config["regime"], ax=ax)
+    fig.tight_layout()
+    save_array_figure(fig, output, "mse_by_m")
+    return output
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -385,6 +413,7 @@ def main():
         if not args.run_id or args.historical:
             parser.error("Statistical plots require --run-id and saved experiment results")
         regimes = ("tall", "fat") if args.regime == "both" else (args.regime,)
+        configs = []
         for regime in regimes:
             base = args.results / args.run_id / "statistical" / regime / args.sensing_mode
             settings = sorted(base.glob("repeat_*/settings.json"))
@@ -392,8 +421,16 @@ def main():
                 raise FileNotFoundError(f"No statistical results in {base}")
             config = json.loads(settings[0].read_text())["configuration"]
             config["repeats"] = args.repeats
-            output = args.output / regime if args.output else None
-            print(plot_statistical(config, args.results, args.run_id, output))
+            configs.append(config)
+        sweep_axes = {statistical_grid(config)[0] for config in configs}
+        if len(sweep_axes) != 1:
+            raise ValueError("Cannot combine L and m sweeps in one figure")
+        if sweep_axes == {"m"} and len(configs) == 2:
+            print(plot_measurement_panels(configs, args.results, args.run_id, args.output))
+        else:
+            for config in configs:
+                output = args.output / config["regime"] if args.output else None
+                print(plot_statistical(config, args.results, args.run_id, output))
         return
     if args.historical:
         if args.phase != "evaluation" or args.regime != "both":

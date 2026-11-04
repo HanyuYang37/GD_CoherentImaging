@@ -114,10 +114,10 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
 def load_config(path):
     """Load statistical settings or expand calibration/evaluation ranges and alphas."""
     config = yaml.safe_load(Path(path).read_text())
-    if "looks" in config:
-        looks = config["looks"]
-        if not looks or looks != sorted(set(looks)) or looks[0] < 1:
-            raise ValueError("looks must contain ascending distinct positive integers")
+    if "looks" in config or "measurements" in config:
+        axis, values = statistical_grid(config)
+        if not values or values != sorted(set(values)) or values[0] < 1:
+            raise ValueError(f"{axis} grid must contain ascending distinct positive integers")
         return config
     for phase in ("calibration", "evaluation"):
         stage = config[phase]
@@ -338,6 +338,24 @@ def statistical_config(config):
     return {key: value for key, value in config.items() if key != "repeats"}
 
 
+def statistical_grid(config):
+    return ("m", config["measurements"]) if "measurements" in config else ("L", config["looks"])
+
+
+def statistical_points(config, A, y):
+    """Prepare each sweep point once and reuse its evaluator across starts."""
+    axis, values = statistical_grid(config)
+    if axis == "L":
+        for L, evaluate in prefix_likelihoods(A, y, config["sigma_z2"], config["k"], values):
+            yield L, A, y, evaluate
+    else:
+        for m in values:
+            sensing, observations = A[..., :m, :], y[:, :m]
+            _, evaluate = next(prefix_likelihoods(
+                sensing, observations, config["sigma_z2"], config["k"], [config["L"]]))
+            yield m, sensing, observations, evaluate
+
+
 def statistical_directory(config, root, run_id):
     return phase_path(root, run_id, "statistical", config["regime"]) / config["sensing_mode"]
 
@@ -390,9 +408,9 @@ def solve_trajectory(config, s0, A, y, truth, evaluate):
     return trace
 
 
-def summarize_trace(path, repeat, L, initialization):
+def summarize_trace(path, repeat, value, initialization, axis="L"):
     with np.load(path) as trace:
-        return dict(repeat=repeat, L=L, initialization=initialization,
+        return dict(repeat=repeat, **{axis: value}, initialization=initialization,
                     updates=len(trace["s"]) - 1, stop_reason=str(trace["stop_reason"]),
                     amplitude_mse=float(trace["amplitude_mse"][-1]),
                     loss=float(trace["loss"][-1]), pg_residual=float(trace["pg_residual"][-1]),
@@ -408,7 +426,7 @@ def write_outcome(output, status, completed, expected, **details):
 
 
 def run_statistical_dataset(config, root, run_id, index, *, resume=False):
-    """Generate L_max once, reuse prefixes/preparation, checkpoint each trajectory."""
+    """Generate the largest dataset once, then fit nested L or m prefixes."""
     if not 0 <= index < config["repeats"]:
         raise ValueError("Repeat index outside the requested repeat count")
     repeat = config["repeat_start"] + index
@@ -426,8 +444,9 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
                         slurm={key: value for key, value in os.environ.items() if key.startswith("SLURM_")})
         (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
 
-    paths = {(L, name): output / "trajectories" / f"L_{L:04d}_{name}.npz"
-             for L in config["looks"] for name in config["initializations"]}
+    axis, values = statistical_grid(config)
+    paths = {(value, name): output / "trajectories" / f"{axis}_{value:04d}_{name}.npz"
+             for value in values for name in config["initializations"]}
     completed = sum(path.exists() for path in paths.values())
     if completed == len(paths) and (output / "summary.csv").exists():
         write_outcome(output, "completed", completed, len(paths))
@@ -435,8 +454,10 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
     write_outcome(output, "running", completed, len(paths))
     try:
         truth, A, y = generate_dataset(
-            **{key: config[key] for key in ("x_min", "x_max", "n", "m", "k", "sigma_z2", "seed")},
-            L=max(config["looks"]), repeat_index=repeat, sensing_mode=config["sensing_mode"],
+            **{key: config[key] for key in ("x_min", "x_max", "n", "k", "sigma_z2", "seed")},
+            m=max(values) if axis == "m" else config["m"],
+            L=max(values) if axis == "L" else config["L"],
+            repeat_index=repeat, sensing_mode=config["sensing_mode"],
         )
         starts = make_initializations(config, repeat)
         if not (output / "dataset.npz").exists():
@@ -445,19 +466,19 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
         A, y = xp.asarray(A), xp.asarray(y)
         starts = {name: xp.asarray(value) for name, value in starts.items()}
 
-        for L, evaluate in prefix_likelihoods(A, y, config["sigma_z2"], config["k"], config["looks"]):
+        for value, sensing, observations, evaluate in statistical_points(config, A, y):
             for name in config["initializations"]:
-                path = paths[L, name]
+                path = paths[value, name]
                 if path.exists():
                     continue
-                trace = solve_trajectory(config, starts[name], A, y, truth, evaluate)
+                trace = solve_trajectory(config, starts[name], sensing, observations, truth, evaluate)
                 save_npz(path, **trace)
                 completed += 1
                 write_outcome(output, "running", completed, len(paths))
-                print(f"{config['regime']} repeat={repeat} L={L} {name}: "
+                print(f"{config['regime']} repeat={repeat} {axis}={value} {name}: "
                       f"{len(trace['s']) - 1} updates, {trace['stop_reason']}", flush=True)
 
-        rows = [summarize_trace(path, repeat, L, name) for (L, name), path in paths.items()]
+        rows = [summarize_trace(path, repeat, value, name, axis) for (value, name), path in paths.items()]
         write_csv(output / "summary.csv", rows)
     except Exception as exc:
         write_outcome(output, "failed", completed, len(paths), error=f"{type(exc).__name__}: {exc}")
