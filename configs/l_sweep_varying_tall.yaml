@@ -1,0 +1,22 @@
+regime: tall
+dtype: float64
+n: 480
+m: 1920
+k: 24
+sigma_z2: 16
+x_min: 0.5
+x_max: 1.5
+seed: 2026110401
+sensing_mode: varying
+paper_method: alg1
+looks: [1, 2, 3, 4, 5, 6, 8, 11, 14, 19, 24, 32, 41, 54, 70, 92, 119, 156, 203, 265,
+  346, 451, 588, 767, 1000]
+repeats: 10
+repeat_start: 0
+max_updates: 100
+stop_rtol: 1.0e-08
+stop_patience: 5
+initializations: [lower, upper, midpoint, nonconstant]
+nonconstant_initialization:
+  distribution: uniform_squared_level_per_block
+  child_stream_index: 4

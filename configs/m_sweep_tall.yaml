@@ -5,7 +5,7 @@ k: 24
 sigma_z2: 16
 x_min: 0.5
 x_max: 1.5
-seed: 2026110501
+seed: 2026110601
 sensing_mode: varying
 paper_method: alg1
 repeats: 10
@@ -18,5 +18,6 @@ nonconstant_initialization:
   distribution: uniform_squared_level_per_block
   child_stream_index: 4
 L: 32
-measurements: [120, 139, 160, 185, 214, 247, 285, 330, 381, 432, 480, 528, 679, 784,
-  906, 1047, 1210, 1397, 1615, 1865, 2155, 2490, 2877, 3324, 3840]
+measurements: [12, 14, 16, 19, 22, 25, 29, 34, 39, 45, 53, 61, 71, 82, 95, 110, 120,
+  148, 172, 199, 231, 268, 311, 360, 432, 480, 528, 651, 755, 875, 960, 1176, 1364,
+  1581, 1920, 2125, 2464, 2857, 3312, 3840]

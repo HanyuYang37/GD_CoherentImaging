@@ -12,7 +12,7 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import LogLocator, NullFormatter, StrMethodFormatter
 import numpy as np
 
-from sim.experiments import statistical_config, statistical_directory, statistical_grid, write_csv
+from sim.experiments import statistical_config, statistical_directory, statistical_grid, statistical_trace_name, write_csv
 
 
 COLORS = {"lower": "#0072B2", "upper": "#D55E00",
@@ -325,7 +325,8 @@ def aggregate_statistical(config, root, run_id):
             rows = list(csv.DictReader(handle))
         seen = set()
         for row in rows:
-            key = int(row[axis]), row["initialization"]
+            value = float(row[axis]) if axis == "sigma_z2" else int(row[axis])
+            key = value, row["initialization"]
             if key not in grouped or key in seen or int(row["repeat"]) != repeat:
                 raise ValueError("Unexpected or duplicate summary row")
             seen.add(key)
@@ -365,11 +366,13 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
               label=f"Mean over {len(config['initializations'])} initializations")
     dimensions = [rf"n={config['n']}"]
     dimensions += [f"{name}={config[name]}" for name in ("m", "L", "k") if name != axis]
-    dimensions.append(rf"\sigma_z^2={config['sigma_z2']:g}")
+    if axis != "sigma_z2":
+        dimensions.append(rf"\sigma_z^2={config['sigma_z2']:g}")
     title = METHOD_LABELS[config['paper_method']]
     if axis == "L":
         title = f"{config['regime'].capitalize()} · " + title
-    labels = {"L": "Number of looks L", "m": "Number of measurements m", "k": "Number of blocks k"}
+    labels = {"L": "Number of looks L", "m": "Number of measurements m",
+              "k": "Number of blocks k", "sigma_z2": r"Noise variance $\sigma_z^2$"}
     ax.set(xlabel=labels[axis],
            ylabel="Mean amplitude MSE",
            title=f"{title} · {config['sensing_mode']} A\n"
@@ -377,7 +380,7 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
     if axis == "m":
         ax.axvline(config["n"], color="gray", linestyle=":", linewidth=1, label="$m=n$")
     if axis != "L":
-        ax.xaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+        ax.xaxis.set_major_locator(LogLocator(subs=(1,) if axis == "sigma_z2" else (1, 2, 5)))
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
         ax.xaxis.set_minor_formatter(NullFormatter())
     ax.grid(True, which="both", alpha=.2)
@@ -408,6 +411,7 @@ def statistical_iteration_means(config, root, run_id, values=None):
     selected = grid if values is None else values
     if not selected or not set(selected) <= set(grid):
         raise ValueError(f"Select {axis} values from the saved experiment grid")
+    selected = [grid[grid.index(value)] for value in selected]
     metrics = ("amplitude_mse", "loss", "pg_residual")
     states = config["max_updates"] + 1
     total = config["repeats"] * len(config["initializations"])
@@ -419,7 +423,7 @@ def statistical_iteration_means(config, root, run_id, values=None):
         capped = 0
         for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
             for start in config["initializations"]:
-                path = base / f"repeat_{repeat:03d}/trajectories/{axis}_{value:04d}_{start}.npz"
+                path = base / f"repeat_{repeat:03d}/trajectories" / statistical_trace_name(axis, value, start)
                 with np.load(path) as trace:
                     curves = np.stack([trace[name] for name in metrics])
                     capped += str(trace["stop_reason"]) == "max_updates"
@@ -459,7 +463,7 @@ def plot_statistical_iterations(config, root, run_id, output=None, values=None):
             if observed < len(iterations):
                 ax.plot(iterations[observed - 1:], curves[metric][observed - 1:],
                         color="#0072B2", linestyle="--")
-            ax.set(title=f"{axis}={value}; cap: {curves['cap_count']}/{total}",
+            ax.set(title=f"{axis}={value:g}; cap: {curves['cap_count']}/{total}",
                    xlabel="Update", ylabel=label)
             if metric != "loss":
                 ax.set_yscale("log")
@@ -484,7 +488,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=10, help="Statistical repeats to aggregate")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"), default="fixed")
     parser.add_argument("--iterations", action="store_true", help="Also plot saved statistical iteration histories")
-    parser.add_argument("--sweep-values", type=int, nargs="+", help="Select m, L or k values for iteration plots")
+    parser.add_argument("--sweep-values", type=float, nargs="+", help="Select sweep values for iteration plots")
     parser.add_argument("--historical", action="store_true")
     args = parser.parse_args()
     if args.phase == "statistical":

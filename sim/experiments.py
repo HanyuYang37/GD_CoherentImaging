@@ -115,10 +115,11 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
 def load_config(path):
     """Load statistical settings or expand calibration/evaluation ranges and alphas."""
     config = yaml.safe_load(Path(path).read_text())
-    if any(key in config for key in ("looks", "measurements", "blocks")):
+    if any(key in config for key in ("looks", "measurements", "blocks", "noise_variances")):
         axis, values = statistical_grid(config)
-        if not values or values != sorted(set(values)) or values[0] < 1:
-            raise ValueError(f"{axis} grid must contain ascending distinct positive integers")
+        if (not values or values != sorted(set(values)) or not np.isfinite(values).all()
+                or values[0] <= 0 or (axis != "sigma_z2" and any(int(v) != v for v in values))):
+            raise ValueError(f"{axis} grid must contain ascending distinct positive values; dimensions must be integers")
         if axis == "k" and values[-1] > config["n"]:
             raise ValueError("Block count k cannot exceed n")
         return config
@@ -342,9 +343,14 @@ def statistical_config(config):
 
 
 def statistical_grid(config):
-    for axis, key in (("k", "blocks"), ("m", "measurements"), ("L", "looks")):
+    for axis, key in (("sigma_z2", "noise_variances"), ("k", "blocks"), ("m", "measurements"), ("L", "looks")):
         if key in config:
             return axis, config[key]
+
+
+def statistical_trace_name(axis, value, start):
+    point = f"{float(value):.17g}" if axis == "sigma_z2" else f"{int(value):04d}"
+    return f"{axis}_{point}_{start}.npz"
 
 
 def statistical_points(config, A, y):
@@ -361,6 +367,29 @@ def statistical_points(config, A, y):
             yield m, sensing, observations, evaluate
 
 
+def observation_likelihood(config, A, y, design=None):
+    if design is None:
+        return next(prefix_likelihoods(A, y, config["sigma_z2"], config["k"], [config["L"]]))[1]
+    prepared = prepare_tall_likelihood(A, y, config["sigma_z2"], design=design)
+    return partial(tall_loss_and_grad, prepared=prepared)
+
+
+def noise_points(config, truth, A, latents):
+    """Scale one standard-normal noise draw, keeping all other randomness fixed."""
+    w, z = latents
+    weights = w * xp.asarray(truth)
+    signal = (A @ weights[..., None])[..., 0] if A.ndim == 3 else weights @ A.T
+    design = prepare_tall_design(A, 1.0) if A.ndim == 3 and config["m"] >= config["n"] else None
+    for variance in config["noise_variances"]:
+        point = dict(config, sigma_z2=variance)
+        y = signal + xp.sqrt(variance) * z
+        offset_shift = (config["m"] - config["n"]) * np.log(variance)
+        scaled = None if design is None else [
+            (U, R, variance * B, offset + offset_shift)
+            for U, R, B, offset in design]
+        yield variance, point, truth, A, y, observation_likelihood(point, A, y, scaled)
+
+
 def complexity_points(config, A, latents, repeat):
     """Change block complexity while sharing A, speckle and additive noise."""
     w, z = latents
@@ -373,12 +402,7 @@ def complexity_points(config, A, latents, repeat):
                               np.random.default_rng(signal_stream))
         weights = w * xp.asarray(truth)
         y = ((A @ weights[..., None])[..., 0] if A.ndim == 3 else weights @ A.T) + z
-        if design is None:
-            _, evaluate = next(prefix_likelihoods(A, y, sigma, k, [config["L"]]))
-        else:
-            prepared = prepare_tall_likelihood(A, y, sigma, design=design)
-            evaluate = partial(tall_loss_and_grad, prepared=prepared)
-        yield k, point, truth, A, y, evaluate
+        yield k, point, truth, A, y, observation_likelihood(point, A, y, design)
 
 
 def statistical_directory(config, root, run_id):
@@ -470,7 +494,7 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
         (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
 
     axis, values = statistical_grid(config)
-    paths = {(value, name): output / "trajectories" / f"{axis}_{value:04d}_{name}.npz"
+    paths = {(value, name): output / "trajectories" / statistical_trace_name(axis, value, name)
              for value in values for name in config["initializations"]}
     completed = sum(path.exists() for path in paths.values())
     if completed == len(paths) and (output / "summary.csv").exists():
@@ -479,17 +503,19 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
     write_outcome(output, "running", completed, len(paths))
     try:
         dataset = generate_dataset(
-            **{key: config[key] for key in ("x_min", "x_max", "n", "sigma_z2", "seed")},
+            **{key: config[key] for key in ("x_min", "x_max", "n", "seed")},
+            sigma_z2=1.0 if axis == "sigma_z2" else config["sigma_z2"],
             k=max(values) if axis == "k" else config["k"],
             m=max(values) if axis == "m" else config["m"],
             L=max(values) if axis == "L" else config["L"],
-            repeat_index=repeat, sensing_mode=config["sensing_mode"], return_latents=axis == "k",
+            repeat_index=repeat, sensing_mode=config["sensing_mode"], return_latents=axis in ("k", "sigma_z2"),
         )
         truth, A, y = dataset[:3]
         A, y = xp.asarray(A), xp.asarray(y)
-        if axis == "k":
+        if axis in ("k", "sigma_z2"):
             latents = tuple(xp.asarray(value) for value in dataset[3:])
-            points = complexity_points(config, A, latents, repeat)
+            points = (complexity_points(config, A, latents, repeat) if axis == "k"
+                      else noise_points(config, truth, A, latents))
         else:
             points = ((value, config, truth, sensing, observations, evaluate)
                       for value, sensing, observations, evaluate in statistical_points(config, A, y))
