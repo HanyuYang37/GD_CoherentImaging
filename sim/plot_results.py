@@ -398,6 +398,79 @@ def plot_measurement_panels(configs, root, run_id, output=None):
     return output
 
 
+def statistical_iteration_means(config, root, run_id, values=None):
+    """Average a fixed population; carry early-stopped traces forward explicitly."""
+    aggregate_statistical(config, root, run_id)
+    axis, grid = statistical_grid(config)
+    selected = grid if values is None else values
+    if not selected or not set(selected) <= set(grid):
+        raise ValueError(f"Select {axis} values from the saved experiment grid")
+    metrics = ("amplitude_mse", "loss", "pg_residual")
+    states = config["max_updates"] + 1
+    total = config["repeats"] * len(config["initializations"])
+    base = statistical_directory(config, root, run_id)
+    means = {}
+    for value in selected:
+        sums = np.zeros((len(metrics), states))
+        observed = np.zeros(states, dtype=int)
+        capped = 0
+        for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
+            for start in config["initializations"]:
+                path = base / f"repeat_{repeat:03d}/trajectories/{axis}_{value:04d}_{start}.npz"
+                with np.load(path) as trace:
+                    curves = np.stack([trace[name] for name in metrics])
+                    capped += str(trace["stop_reason"]) == "max_updates"
+                length = curves.shape[1]
+                if not 1 <= length <= states or not np.isfinite(curves).all():
+                    raise ValueError(f"Invalid saved history: {path}")
+                sums += np.pad(curves, ((0, 0), (0, states - length)), mode="edge")
+                observed[:length] += 1
+        means[value] = dict(zip(metrics, sums / total))
+        means[value].update(observed_fraction=observed / total, cap_count=capped)
+    return means
+
+
+def plot_statistical_iterations(config, root, run_id, output=None, values=None):
+    """Small multiples expose convergence separately at each sweep point."""
+    axis, _ = statistical_grid(config)
+    means = statistical_iteration_means(config, root, run_id, values)
+    default = statistical_directory(config, root, run_id) / "figures" / f"repeats_{config['repeats']:03d}"
+    output = Path(output) if output else default
+    output.mkdir(parents=True, exist_ok=True)
+    metrics = ("amplitude_mse", "loss", "pg_residual")
+    rows = [dict(**{axis: value}, iteration=t,
+                 **{name: float(curves[name][t]) for name in metrics},
+                 observed_fraction=float(curves["observed_fraction"][t]))
+            for value, curves in means.items() for t in range(config["max_updates"] + 1)]
+    write_csv(output / "mean_iteration_metrics.csv", rows)
+    columns = min(5, len(means))
+    rows = (len(means) + columns - 1) // columns
+    iterations = np.arange(config["max_updates"] + 1)
+    total = config["repeats"] * len(config["initializations"])
+    for metric, label in zip(metrics, ("Mean amplitude MSE", "Mean likelihood loss", "Mean PG residual")):
+        fig, axes = plt.subplots(rows, columns, figsize=(3.4 * columns, 2.6 * rows + .8),
+                                 squeeze=False, sharex=True)
+        for ax, (value, curves) in zip(axes.flat, means.items()):
+            observed = np.count_nonzero(curves["observed_fraction"] == 1)
+            ax.plot(iterations[:observed], curves[metric][:observed], color="#0072B2")
+            if observed < len(iterations):
+                ax.plot(iterations[observed - 1:], curves[metric][observed - 1:],
+                        color="#0072B2", linestyle="--")
+            ax.set(title=f"{axis}={value}; cap: {curves['cap_count']}/{total}",
+                   xlabel="Update", ylabel=label)
+            if metric != "loss":
+                ax.set_yscale("log")
+            ax.grid(True, alpha=.2)
+        for ax in list(axes.flat)[len(means):]:
+            ax.set_visible(False)
+        fig.suptitle(f"{METHOD_LABELS[config['paper_method']]} · {config['sensing_mode']} A · "
+                     f"{config['repeats']} repeats × {len(config['initializations'])} starts\n"
+                     "Dashed: some early-stopped traces held at their final value")
+        fig.tight_layout(rect=(0, 0, 1, .94))
+        save_array_figure(fig, output, f"iterations_{metric}")
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, default=Path("results/ginsburg"))
@@ -407,6 +480,8 @@ def main():
     parser.add_argument("--regime", choices=("tall", "fat", "both"), default="both")
     parser.add_argument("--repeats", type=int, default=10, help="Statistical repeats to aggregate")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"), default="fixed")
+    parser.add_argument("--iterations", action="store_true", help="Also plot saved statistical iteration histories")
+    parser.add_argument("--sweep-values", type=int, nargs="+", help="Select m or L values for iteration plots")
     parser.add_argument("--historical", action="store_true")
     args = parser.parse_args()
     if args.phase == "statistical":
@@ -431,6 +506,11 @@ def main():
             for config in configs:
                 output = args.output / config["regime"] if args.output else None
                 print(plot_statistical(config, args.results, args.run_id, output))
+        if args.iterations:
+            for config in configs:
+                output = args.output / config["regime"] if args.output else None
+                print(plot_statistical_iterations(config, args.results, args.run_id,
+                                                  output, args.sweep_values))
         return
     if args.historical:
         if args.phase != "evaluation" or args.regime != "both":

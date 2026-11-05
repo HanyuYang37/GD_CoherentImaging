@@ -12,9 +12,8 @@
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit from the repository root}"
 : "${SLURM_ARRAY_TASK_ID:?Submit with an explicit --array range and concurrency limit}"
-: "${GD_BENCH_ACTIVATE:?Set this to your Ginsburg environment activation file}"
 module load cuda12.0/toolkit
-source "$GD_BENCH_ACTIVATE"
+source "${GD_BENCH_ACTIVATE:-$HOME/.venvs/gd-coherent-imaging/bin/activate}"
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:?Missing CPU allocation}"
 export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS" MKL_NUM_THREADS="$OMP_NUM_THREADS"
