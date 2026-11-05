@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from functools import partial
 from datetime import datetime, timezone
 import json
 import os
@@ -11,10 +12,10 @@ from time import perf_counter
 import numpy as np
 import yaml
 
-from sim.data import generate_dataset
+from sim.data import generate_dataset, sample_signal
 from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
-from sim.likelihood import prepare_tall_likelihood, prefix_likelihoods
+from sim.likelihood import prepare_tall_likelihood, prepare_tall_design, prefix_likelihoods, tall_loss_and_grad
 from threadpoolctl import threadpool_info, threadpool_limits
 
 
@@ -114,10 +115,12 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
 def load_config(path):
     """Load statistical settings or expand calibration/evaluation ranges and alphas."""
     config = yaml.safe_load(Path(path).read_text())
-    if "looks" in config or "measurements" in config:
+    if any(key in config for key in ("looks", "measurements", "blocks")):
         axis, values = statistical_grid(config)
         if not values or values != sorted(set(values)) or values[0] < 1:
             raise ValueError(f"{axis} grid must contain ascending distinct positive integers")
+        if axis == "k" and values[-1] > config["n"]:
+            raise ValueError("Block count k cannot exceed n")
         return config
     for phase in ("calibration", "evaluation"):
         stage = config[phase]
@@ -339,7 +342,9 @@ def statistical_config(config):
 
 
 def statistical_grid(config):
-    return ("m", config["measurements"]) if "measurements" in config else ("L", config["looks"])
+    for axis, key in (("k", "blocks"), ("m", "measurements"), ("L", "looks")):
+        if key in config:
+            return axis, config[key]
 
 
 def statistical_points(config, A, y):
@@ -354,6 +359,26 @@ def statistical_points(config, A, y):
             _, evaluate = next(prefix_likelihoods(
                 sensing, observations, config["sigma_z2"], config["k"], [config["L"]]))
             yield m, sensing, observations, evaluate
+
+
+def complexity_points(config, A, latents, repeat):
+    """Change block complexity while sharing A, speckle and additive noise."""
+    w, z = latents
+    sigma = config["sigma_z2"]
+    design = prepare_tall_design(A, sigma) if A.ndim == 3 and config["m"] >= config["n"] else None
+    signal_stream = np.random.SeedSequence([config["seed"], repeat]).spawn(1)[0]
+    for k in config["blocks"]:
+        point = dict(config, k=k)
+        truth = sample_signal(config["x_min"], config["x_max"], config["n"], k,
+                              np.random.default_rng(signal_stream))
+        weights = w * xp.asarray(truth)
+        y = ((A @ weights[..., None])[..., 0] if A.ndim == 3 else weights @ A.T) + z
+        if design is None:
+            _, evaluate = next(prefix_likelihoods(A, y, sigma, k, [config["L"]]))
+        else:
+            prepared = prepare_tall_likelihood(A, y, sigma, design=design)
+            evaluate = partial(tall_loss_and_grad, prepared=prepared)
+        yield k, point, truth, A, y, evaluate
 
 
 def statistical_directory(config, root, run_id):
@@ -426,7 +451,7 @@ def write_outcome(output, status, completed, expected, **details):
 
 
 def run_statistical_dataset(config, root, run_id, index, *, resume=False):
-    """Generate the largest dataset once, then fit nested L or m prefixes."""
+    """Run the L, m or k sweep, reusing the repeat's random components."""
     if not 0 <= index < config["repeats"]:
         raise ValueError("Repeat index outside the requested repeat count")
     repeat = config["repeat_start"] + index
@@ -453,25 +478,34 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
         return output
     write_outcome(output, "running", completed, len(paths))
     try:
-        truth, A, y = generate_dataset(
-            **{key: config[key] for key in ("x_min", "x_max", "n", "k", "sigma_z2", "seed")},
+        dataset = generate_dataset(
+            **{key: config[key] for key in ("x_min", "x_max", "n", "sigma_z2", "seed")},
+            k=max(values) if axis == "k" else config["k"],
             m=max(values) if axis == "m" else config["m"],
             L=max(values) if axis == "L" else config["L"],
-            repeat_index=repeat, sensing_mode=config["sensing_mode"],
+            repeat_index=repeat, sensing_mode=config["sensing_mode"], return_latents=axis == "k",
         )
-        starts = make_initializations(config, repeat)
-        if not (output / "dataset.npz").exists():
-            save_npz(output / "dataset.npz", x_star=truth,
-                     initializations=np.stack([starts[name] for name in config["initializations"]]))
+        truth, A, y = dataset[:3]
         A, y = xp.asarray(A), xp.asarray(y)
-        starts = {name: xp.asarray(value) for name, value in starts.items()}
-
-        for value, sensing, observations, evaluate in statistical_points(config, A, y):
+        if axis == "k":
+            latents = tuple(xp.asarray(value) for value in dataset[3:])
+            points = complexity_points(config, A, latents, repeat)
+        else:
+            points = ((value, config, truth, sensing, observations, evaluate)
+                      for value, sensing, observations, evaluate in statistical_points(config, A, y))
+        del dataset
+        for value, point, point_truth, sensing, observations, evaluate in points:
+            starts = make_initializations(point, repeat)
+            dataset_file = output / (f"dataset_k_{value:04d}.npz" if axis == "k" else "dataset.npz")
+            if not dataset_file.exists():
+                save_npz(dataset_file, x_star=point_truth,
+                         initializations=np.stack([starts[name] for name in config["initializations"]]))
+            starts = {name: xp.asarray(start) for name, start in starts.items()}
             for name in config["initializations"]:
                 path = paths[value, name]
                 if path.exists():
                     continue
-                trace = solve_trajectory(config, starts[name], sensing, observations, truth, evaluate)
+                trace = solve_trajectory(point, starts[name], sensing, observations, point_truth, evaluate)
                 save_npz(path, **trace)
                 completed += 1
                 write_outcome(output, "running", completed, len(paths))

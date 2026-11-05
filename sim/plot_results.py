@@ -363,17 +363,20 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
     ax.loglog(values, [row["mean_amplitude_mse"] for row in averaged],
               color=METHOD_COLORS[config["paper_method"]], marker="o", markersize=3.5,
               label=f"Mean over {len(config['initializations'])} initializations")
-    fixed_dimension = rf"m={config['m']}" if axis == "L" else rf"L={config['L']}"
+    dimensions = [rf"n={config['n']}"]
+    dimensions += [f"{name}={config[name]}" for name in ("m", "L", "k") if name != axis]
+    dimensions.append(rf"\sigma_z^2={config['sigma_z2']:g}")
     title = METHOD_LABELS[config['paper_method']]
     if axis == "L":
         title = f"{config['regime'].capitalize()} · " + title
-    ax.set(xlabel="Number of looks L" if axis == "L" else "Number of measurements m",
+    labels = {"L": "Number of looks L", "m": "Number of measurements m", "k": "Number of blocks k"}
+    ax.set(xlabel=labels[axis],
            ylabel="Mean amplitude MSE",
            title=f"{title} · {config['sensing_mode']} A\n"
-                 rf"$n={config['n']},\ {fixed_dimension},\ k={config['k']},\ "
-                 rf"\sigma_z^2={config['sigma_z2']:g}$; {config['repeats']} repeats")
+                 "$" + r",\ ".join(dimensions) + f"$; {config['repeats']} repeats")
     if axis == "m":
         ax.axvline(config["n"], color="gray", linestyle=":", linewidth=1, label="$m=n$")
+    if axis != "L":
         ax.xaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}"))
         ax.xaxis.set_minor_formatter(NullFormatter())
@@ -385,7 +388,7 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
     return output
 
 
-def plot_measurement_panels(configs, root, run_id, output=None):
+def plot_statistical_panels(configs, root, run_id, output=None):
     config = configs[0]
     default = (Path(root) / run_id / "statistical" / "figures" / config["sensing_mode"]
                / f"repeats_{config['repeats']:03d}")
@@ -394,7 +397,7 @@ def plot_measurement_panels(configs, root, run_id, output=None):
     for ax, config in zip(axes, configs):
         plot_statistical(config, root, run_id, output / config["regime"], ax=ax)
     fig.tight_layout()
-    save_array_figure(fig, output, "mse_by_m")
+    save_array_figure(fig, output, f"mse_by_{statistical_grid(config)[0]}")
     return output
 
 
@@ -481,7 +484,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=10, help="Statistical repeats to aggregate")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"), default="fixed")
     parser.add_argument("--iterations", action="store_true", help="Also plot saved statistical iteration histories")
-    parser.add_argument("--sweep-values", type=int, nargs="+", help="Select m or L values for iteration plots")
+    parser.add_argument("--sweep-values", type=int, nargs="+", help="Select m, L or k values for iteration plots")
     parser.add_argument("--historical", action="store_true")
     args = parser.parse_args()
     if args.phase == "statistical":
@@ -499,9 +502,9 @@ def main():
             configs.append(config)
         sweep_axes = {statistical_grid(config)[0] for config in configs}
         if len(sweep_axes) != 1:
-            raise ValueError("Cannot combine L and m sweeps in one figure")
-        if sweep_axes == {"m"} and len(configs) == 2:
-            print(plot_measurement_panels(configs, args.results, args.run_id, args.output))
+            raise ValueError("Cannot combine different sweep axes in one figure")
+        if sweep_axes != {"L"} and len(configs) == 2:
+            print(plot_statistical_panels(configs, args.results, args.run_id, args.output))
         else:
             for config in configs:
                 output = args.output / config["regime"] if args.output else None

@@ -33,7 +33,20 @@ def loss_and_grad(s, A, y, sigma_z2):
     return loss / L, gradient / L
 
 
-def prepare_tall_likelihood(A, y, sigma_z2, *, return_offsets=False):
+def prepare_tall_design(A, sigma_z2):
+    """Cache the tall sensing reduction when observations change across k."""
+    _, m, n = A.shape
+    design = []
+    for sensing in A:
+        U, R = np.linalg.qr(sensing, mode="reduced")
+        inverse_R = solve_triangular(R, np.eye(n), lower=False)
+        noise = sigma_z2 * (inverse_R @ inverse_R.T)
+        offset = 2 * np.log(np.abs(np.diag(R))).sum() + (m - n) * np.log(sigma_z2)
+        design.append((U, R, noise, offset))
+    return design
+
+
+def prepare_tall_likelihood(A, y, sigma_z2, *, return_offsets=False, design=None):
     """Prepare (u, B, constant) once for fixed tall data, using thin QR.
 
     Assume float64-compatible A (L,m,n), y (L,m), m >= n, full column
@@ -42,6 +55,7 @@ def prepare_tall_likelihood(A, y, sigma_z2, *, return_offsets=False):
     Reuse this tuple across iterations, starts, and stepsizes for this dataset.
     With return_offsets=True, return the per-look constants instead of their
     average, allowing exact prefix likelihoods without repeating QR work.
+    Optional design comes from prepare_tall_design for the same A and noise.
 
     Proof of the exact reduction: with A = U R, U.T U = I, and
     C = diag(s) + sigma_z2 R^{-1} R^{-T},
@@ -64,15 +78,18 @@ def prepare_tall_likelihood(A, y, sigma_z2, *, return_offsets=False):
     identity = np.eye(n, dtype=np.float64)
     offsets = np.empty(L, dtype=np.float64)
     for ell, (sensing, observation) in enumerate(zip(A, y)):
-        U, R = np.linalg.qr(sensing, mode="reduced")  # U: (m,n), R: (n,n).
+        if design is None:
+            U, R = np.linalg.qr(sensing, mode="reduced")
+            inverse_R = solve_triangular(R, identity, lower=False)
+            noise = sigma_z2 * (inverse_R @ inverse_R.T)
+            offset = 2 * np.log(np.abs(np.diag(R))).sum() + (m - n) * np.log(sigma_z2)
+        else:
+            U, R, noise, offset = design[ell]
         projected_y = U.T @ observation                # (n,).
         u[ell] = solve_triangular(R, projected_y, lower=False)
-        inverse_R = solve_triangular(R, identity, lower=False)
-        B[ell] = sigma_z2 * (inverse_R @ inverse_R.T)
+        B[ell] = noise
         residual = observation - U @ projected_y       # (m,), no complement needed.
-        offsets[ell] = (2.0 * np.log(np.abs(np.diag(R))).sum()
-                     + (m - n) * np.log(sigma_z2)
-                     + residual @ residual / sigma_z2)
+        offsets[ell] = offset + residual @ residual / sigma_z2
 
     return u, B, offsets if return_offsets else offsets.mean()
 
