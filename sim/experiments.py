@@ -16,6 +16,7 @@ from sim.data import generate_dataset, sample_signal
 from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
 from sim.likelihood import prepare_tall_likelihood, prepare_tall_design, prefix_likelihoods, tall_loss_and_grad
+from sim.likelihood import prepare_projected_design, projected_prefix_likelihoods
 from threadpoolctl import threadpool_info, threadpool_limits
 
 
@@ -65,7 +66,7 @@ def trajectory_metrics(trace, x_star, lower, upper):
 
 
 def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
-                      iteration_writer, summary_writer, *, prepared_tall=None):
+                      iteration_writer, summary_writer, *, prepared_tall=None, loss_grad=None):
     """Run one fresh trajectory, save its returned states, and report failures.
 
     A (L,m,n) and y (L,m) are reused unchanged. x_star (n,) is used only
@@ -79,6 +80,7 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
             x_min=config["x_min"], x_max=config["x_max"], T=updates,
             method=identifiers["method"], alpha=identifiers["alpha"],
             prepared_tall=prepared_tall,
+            loss_grad=loss_grad,
         )
         # Copy completed histories once; this also waits for CUDA work to finish.
         trace = {name: to_numpy(values) for name, values in trace.items()}
@@ -282,6 +284,8 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             sigma_z2=config["sigma_z2"],
             seed=config["seed"],
             repeat_index=repeat,
+            sensing_mode=config.get("sensing_mode", "varying"),
+            ensemble=config.get("ensemble", "gaussian"),
         )
         starts = make_initializations(config, repeat)
         dataset_file = output / f"datasets/repeat_{repeat}.npz"
@@ -295,7 +299,10 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
 
         # Share the exact tall reduction across all methods, alphas and starts.
         prepared = None
-        if config["regime"] == "tall":
+        evaluate = None
+        if config.get("ensemble") == "sors_dct":
+            evaluate = observation_likelihood(config, A, y)
+        elif config["regime"] == "tall":
             prepared = prepare_tall_likelihood(A, y, config["sigma_z2"])
             if not GPU:
                 for array in prepared[:2]:
@@ -322,6 +329,7 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
                         config, output, identifiers, starts[initialization], A, y, truth,
                         config[phase]["updates"], iteration_writer, summary_writer,
                         prepared_tall=prepared,
+                        loss_grad=evaluate,
                     )
                     iterations.flush()
                     summaries.flush()
@@ -357,17 +365,24 @@ def statistical_points(config, A, y):
     """Prepare each sweep point once and reuse its evaluator across starts."""
     axis, values = statistical_grid(config)
     if axis == "L":
-        for L, evaluate in prefix_likelihoods(A, y, config["sigma_z2"], config["k"], values):
+        for L, evaluate in experiment_prefixes(config, A, y, values):
             yield L, A, y, evaluate
     else:
         for m in values:
             sensing, observations = A[..., :m, :], y[:, :m]
-            _, evaluate = next(prefix_likelihoods(
-                sensing, observations, config["sigma_z2"], config["k"], [config["L"]]))
+            _, evaluate = next(experiment_prefixes(config, sensing, observations, [config["L"]]))
             yield m, sensing, observations, evaluate
 
 
+def experiment_prefixes(config, A, y, looks, design=None):
+    if config.get("ensemble") == "sors_dct":
+        return projected_prefix_likelihoods(A, y, config["sigma_z2"], config["k"], looks, design=design)
+    return prefix_likelihoods(A, y, config["sigma_z2"], config["k"], looks)
+
+
 def observation_likelihood(config, A, y, design=None):
+    if config.get("ensemble") == "sors_dct":
+        return next(experiment_prefixes(config, A, y, [config["L"]], design))[1]
     if design is None:
         return next(prefix_likelihoods(A, y, config["sigma_z2"], config["k"], [config["L"]]))[1]
     prepared = prepare_tall_likelihood(A, y, config["sigma_z2"], design=design)
@@ -379,12 +394,14 @@ def noise_points(config, truth, A, latents):
     w, z = latents
     weights = w * xp.asarray(truth)
     signal = (A @ weights[..., None])[..., 0] if A.ndim == 3 else weights @ A.T
-    design = prepare_tall_design(A, 1.0) if A.ndim == 3 and config["m"] >= config["n"] else None
+    sors = config.get("ensemble") == "sors_dct"
+    design = (prepare_projected_design(A) if sors else
+              prepare_tall_design(A, 1.0) if A.ndim == 3 and config["m"] >= config["n"] else None)
     for variance in config["noise_variances"]:
         point = dict(config, sigma_z2=variance)
         y = signal + xp.sqrt(variance) * z
         offset_shift = (config["m"] - config["n"]) * np.log(variance)
-        scaled = None if design is None else [
+        scaled = design if sors else None if design is None else [
             (U, R, variance * B, offset + offset_shift)
             for U, R, B, offset in design]
         yield variance, point, truth, A, y, observation_likelihood(point, A, y, scaled)
@@ -394,7 +411,8 @@ def complexity_points(config, A, latents, repeat):
     """Change block complexity while sharing A, speckle and additive noise."""
     w, z = latents
     sigma = config["sigma_z2"]
-    design = prepare_tall_design(A, sigma) if A.ndim == 3 and config["m"] >= config["n"] else None
+    design = (prepare_projected_design(A) if config.get("ensemble") == "sors_dct" else
+              prepare_tall_design(A, sigma) if A.ndim == 3 and config["m"] >= config["n"] else None)
     signal_stream = np.random.SeedSequence([config["seed"], repeat]).spawn(1)[0]
     for k in config["blocks"]:
         point = dict(config, k=k)
@@ -509,6 +527,7 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
             m=max(values) if axis == "m" else config["m"],
             L=max(values) if axis == "L" else config["L"],
             repeat_index=repeat, sensing_mode=config["sensing_mode"], return_latents=axis in ("k", "sigma_z2"),
+            ensemble=config.get("ensemble", "gaussian"),
         )
         truth, A, y = dataset[:3]
         A, y = xp.asarray(A), xp.asarray(y)
@@ -555,6 +574,8 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
+    parser.add_argument("--ensemble", choices=("gaussian", "sors_dct"),
+                        help="Sensing distribution; SORS uses unscaled orthonormal DCT-II rows")
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--calibration-run")
     parser.add_argument("--include-pgd-g", action="store_true")
@@ -565,6 +586,8 @@ def main():
         config["repeats"] = args.repeats
     if args.sensing_mode is not None:
         config["sensing_mode"] = args.sensing_mode
+    if args.ensemble is not None:
+        config["ensemble"] = args.ensemble
     cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
     with threadpool_limits(limits=cpus):
         outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,

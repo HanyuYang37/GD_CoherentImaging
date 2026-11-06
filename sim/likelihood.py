@@ -5,6 +5,64 @@ from functools import partial
 from sim.backend import xp as np, solve_triangular
 
 
+def prepare_projected_design(A):
+    """Thin QR without inverting R; valid for repeated SORS rows and any rank."""
+    matrices = A[None] if A.ndim == 2 else A
+    return [np.linalg.qr(matrix, mode="reduced") for matrix in matrices]
+
+
+def projected_prefix_likelihoods(A, y, sigma_z2, k, looks, *, design=None):
+    """Exact noise-regularized QR likelihood, including rank-deficient A.
+
+    With A=UR, retain v=U.T y and covariance R diag(s) R.T + sigma_z2 I.
+    The omitted orthogonal complement contributes only an s-independent
+    log determinant and residual norm. No singular-value threshold or jitter.
+    Fixed sensing uses block kernels and cumulative observation moments.
+    """
+    matrices = A[None] if A.ndim == 2 else A
+    # Stream QRs for large look sweeps: retaining every U duplicates the
+    # entire sensing tensor. Explicit designs are reused only for k/noise.
+    if design is None:
+        design = (np.linalg.qr(matrix, mode="reduced") for matrix in matrices)
+    factors, samples, offsets = [], [], []
+    for ell, ((U, R), matrix) in enumerate(zip(design, matrices)):
+        observations = y if A.ndim == 2 else y[ell:ell + 1]
+        projected = observations @ U
+        residual = observations - projected @ U.T
+        offsets.append((matrix.shape[0] - R.shape[0]) * np.log(sigma_z2)
+                       + np.sum(residual**2, axis=1) / sigma_z2)
+        factors.append(R)
+        samples.append(projected)
+    if A.ndim == 2:
+        R, samples = factors[0], samples[0]
+        blocks = np.array_split(R, k, axis=1)
+        sizes = [block.shape[1] for block in blocks]
+        starts = np.asarray([sum(sizes[:j]) for j in range(k)])
+        evaluate = partial(fixed_fat_loss_and_grad,
+                           kernels=np.stack([block @ block.T for block in blocks]),
+                           sizes=sizes, starts=starts, sigma_z2=sigma_z2)
+        moment_sum = np.zeros((R.shape[0], R.shape[0]), dtype=np.float64)
+        offset_sum = np.cumsum(offsets[0])
+        previous = 0
+        for L in looks:
+            chunk = samples[previous:L]
+            moment_sum += chunk.T @ chunk
+            yield L, partial(evaluate, moment=moment_sum / L,
+                             constant=offset_sum[L - 1] / L)
+            previous = L
+    else:
+        factors, samples = np.stack(factors), np.concatenate(samples)
+        offset_sum = np.cumsum(np.concatenate(offsets))
+        for L in looks:
+            yield L, partial(projected_loss_and_grad, A=factors[:L], y=samples[:L],
+                             sigma_z2=sigma_z2, constant=offset_sum[L - 1] / L)
+
+
+def projected_loss_and_grad(s, *, A, y, sigma_z2, constant):
+    loss, gradient = loss_and_grad(s, A, y, sigma_z2)
+    return loss + constant, gradient
+
+
 def loss_and_grad(s, A, y, sigma_z2):
     """Return float64 scalar F and full s-gradient (n,).
 

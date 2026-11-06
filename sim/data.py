@@ -1,6 +1,30 @@
-"""Real Gaussian coherent-imaging data from the paper's observation model."""
+"""Real coherent-imaging data with Gaussian or Definition 3.2 SORS sensing."""
 
 import numpy as np
+
+
+def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian"):
+    """Draw Gaussian A or A=HD with iid DCT-II rows and column signs.
+
+    SORS uses the orthonormal DCT-II (Delta=sqrt(2)), sampling rows with
+    replacement, including when m>n. No additional normalization is applied.
+    Each varying look draws independent row indices and a fresh diagonal D.
+    """
+    if sensing_mode not in ("fixed", "varying"):
+        raise ValueError("sensing_mode must be fixed or varying")
+    shape = (m, n) if sensing_mode == "fixed" else (L, m, n)
+    if ensemble == "gaussian":
+        return rng.standard_normal(shape, dtype=np.float64)
+    if ensemble != "sors_dct":
+        raise ValueError("ensemble must be gaussian or sors_dct")
+    from scipy.fft import dct
+    F = dct(np.eye(n), type=2, norm="ortho", axis=0)
+    A = np.empty(shape, dtype=np.float64)
+    for matrix in ([A] if sensing_mode == "fixed" else A):
+        rows = rng.integers(n, size=m)
+        signs = 2 * rng.integers(2, size=n) - 1
+        matrix[:] = F[rows] * signs
+    return A
 
 
 def sample_signal(x_min, x_max, n, k, rng):
@@ -18,7 +42,7 @@ def sample_signal(x_min, x_max, n, k, rng):
 
 def generate_observations(
     x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng,
-    *, sensing_mode="varying", return_latents=False,
+    *, sensing_mode="varying", ensemble="gaussian", return_latents=False,
 ):
     """Return float64 A (L,m,n), y (L,m) for a supplied truth x_star (n,).
 
@@ -29,10 +53,7 @@ def generate_observations(
     """
     x_star = np.asarray(x_star, dtype=np.float64)
     n = x_star.size
-    if sensing_mode not in ("fixed", "varying"):
-        raise ValueError("sensing_mode must be fixed or varying")
-    shape = (m, n) if sensing_mode == "fixed" else (L, m, n)
-    A = sensing_rng.standard_normal(shape, dtype=np.float64)
+    A = sample_sensing(n, m, L, sensing_rng, sensing_mode=sensing_mode, ensemble=ensemble)
     w = speckle_rng.standard_normal((L, n), dtype=np.float64)
     z = np.sqrt(sigma_z2) * noise_rng.standard_normal((L, m), dtype=np.float64)
     if sensing_mode == "fixed":
@@ -45,7 +66,7 @@ def generate_observations(
 
 
 def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0,
-                     *, sensing_mode="varying", return_latents=False):
+                     *, sensing_mode="varying", ensemble="gaussian", return_latents=False):
     """Return float64 x_star (n,), A (L,m,n), y (L,m) for one repeat.
 
     seed and repeat_index are nonnegative integers. Four separate streams
@@ -59,6 +80,6 @@ def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0,
     x_star = sample_signal(x_min, x_max, n, k, signal_rng)
     observations = generate_observations(
         x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng,
-        sensing_mode=sensing_mode, return_latents=return_latents,
+        sensing_mode=sensing_mode, ensemble=ensemble, return_latents=return_latents,
     )
     return (x_star, *observations)
