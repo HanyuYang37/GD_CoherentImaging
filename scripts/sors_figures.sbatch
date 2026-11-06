@@ -15,15 +15,25 @@ export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS="$SLURM_CPUS_
 phase=${1:?Missing phase}
 prefix=${2:?Missing run prefix}
 repeats=${3:?Missing repeat count}
-if [[ $phase == statistical ]]; then
+if [[ $phase == statistical || $phase == preliminary ]]; then
+    plot_sweep() {
+        if [[ $phase == preliminary ]]; then
+            python -m sim.plot_results "$@" --completed-only
+        else
+            python -m sim.plot_results "$@"
+        fi
+    }
     for mode in fixed varying; do
-        python -m sim.plot_results --phase statistical --run-id "${prefix}_l" \
+        plot_sweep --phase statistical --run-id "${prefix}_l" \
             --sensing-mode "$mode" --repeats "$repeats" --iterations
     done
     for axis in m k noise; do
-        python -m sim.plot_results --phase statistical --run-id "${prefix}_${axis}" \
+        plot_sweep --phase statistical --run-id "${prefix}_${axis}" \
             --sensing-mode varying --repeats "$repeats" --iterations
     done
 else
     python -m sim.plot_results --phase "$phase" --run-id "${prefix}_optimization"
+    if [[ $phase == calibration ]]; then
+        python -m sim.select_alpha --run-id "${prefix}_optimization"
+    fi
 fi

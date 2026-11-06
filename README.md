@@ -27,7 +27,9 @@ The optimization configs retain the original dimensions, seeds, 10
 calibration datasets, 100 evaluation datasets, 20 PGD step candidates,
 100 updates, and four initializations. Their upper step-grid endpoints
 are widened by 1024 to cover the weaker gradients of unscaled DCT sensing.
-Inspect calibration before choosing one fixed PGD step per regime; if
+Calibration plotting also selects one fixed PGD step per regime by the
+lowest mean final amplitude MSE across calibration datasets and starts
+(exact ties favor the smaller alpha). Inspect the calibration curves; if
 the best region lies at a grid boundary, extend the grid and recalibrate
 under a new run prefix.
 
@@ -61,12 +63,12 @@ bash scripts/sors_ginsburg.sh plot-calibration
 ```
 
 After that figure job finishes, inspect the PGD calibration curves in
-`results/ginsburg/${RUN_PREFIX}_optimization/calibration/figures/` and
-choose `TALL_ALPHA` and `FAT_ALPHA` from the tested candidates, using
-the same calibration criterion as the current workflow. Then submit:
+`results/ginsburg/${RUN_PREFIX}_optimization/calibration/figures/` and the
+candidate scores in the adjacent `alpha_selection.json`. The selected
+steps are saved in `selected_alphas.sh`. Load them and submit evaluation:
 
 ```bash
-# Set these to the two selected numerical values first.
+source "results/ginsburg/${RUN_PREFIX}_optimization/calibration/selected_alphas.sh"
 bash scripts/sors_ginsburg.sh evaluation "${TALL_ALPHA:?Set selected tall alpha}" "${FAT_ALPHA:?Set selected fat alpha}"
 ```
 
@@ -91,3 +93,39 @@ Every experiment submission includes `--resume`. Repeating a submission
 after its previous jobs have stopped retains completed trajectories.
 Do not submit simultaneous writers for the same run/repeat. A pilot can
 use `REPEATS=10`; extending to `REPEATS=100` preserves those repeats.
+
+## Preliminary figures while sweeps are running
+
+```bash
+export RUN_PREFIX=sors_dct_20261106
+export REPEATS=100
+bash scripts/sors_ginsburg.sh plot-preliminary
+```
+
+This submits a CPU figure job covering every statistical sweep, including
+iteration diagnostics. Each regime/mode uses a snapshot of its fully
+completed repeats, including noncontiguous IDs; partial repeats are
+excluded. The actual count is shown on each plot and the selected IDs
+are saved in `included_repeats.json`. Output goes under
+`results/ginsburg/${RUN_PREFIX}_{l,m,k,noise}/statistical/figures/preliminary/`
+in timestamped subdirectories. Existing final plots and running experiment
+files are untouched. An entirely empty group raises an error.
+
+For an individual sweep, use for example:
+
+```bash
+python -m sim.plot_results --phase statistical --run-id "${RUN_PREFIX}_m" \
+    --sensing-mode varying --repeats 100 --completed-only --iterations
+```
+
+The calibration selection can also be run separately, without plotting:
+
+```bash
+python -m sim.select_alpha --run-id "${RUN_PREFIX}_optimization"
+```
+
+It validates all raw calibration datasets before writing the report and
+shell file, and prints the two selected values. It uses only calibration
+data; evaluation data are never used for selection. `--criterion tail_loss`
+instead selects the mean likelihood over the final ten recorded states,
+matching the older pilot configuration's truth-free criterion.

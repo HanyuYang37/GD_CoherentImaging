@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run from the repository root. Each array element is one dataset/repeat.
 set -euo pipefail
-stage=${1:?Usage: bash scripts/sors_ginsburg.sh calibration|evaluation|statistical|plot-calibration|plot-evaluation|plot-statistical [tall-alpha fat-alpha]}
+stage=${1:?Usage: bash scripts/sors_ginsburg.sh calibration|evaluation|statistical|plot-calibration|plot-evaluation|plot-statistical|plot-preliminary [tall-alpha fat-alpha]}
 prefix=${RUN_PREFIX:-sors_dct_20261106}
 concurrency=${CONCURRENCY:-4}
 repeats=${REPEATS:-100}
@@ -44,7 +44,7 @@ case "$stage" in
             done
         done
         ;;
-    plot-calibration|plot-evaluation|plot-statistical)
+    plot-calibration|plot-evaluation|plot-statistical|plot-preliminary)
         sbatch scripts/sors_figures.sbatch "${stage#plot-}" "$prefix" "$repeats"
         ;;
     *) echo "Unknown stage: $stage" >&2; exit 2 ;;

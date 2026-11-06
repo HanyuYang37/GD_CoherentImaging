@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import matplotlib
@@ -312,12 +313,18 @@ def aggregate_statistical(config, root, run_id):
     grouped = {(value, name): [] for value in values for name in config["initializations"]}
     base = statistical_directory(config, root, run_id)
     expected = len(grouped)
-    for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
+    expected_config = statistical_config({key: value for key, value in config.items()
+                                          if key != "plot_repeat_indices"})
+    for repeat in plotting_repeats(config):
         leaf = base / f"repeat_{repeat:03d}"
         settings = json.loads((leaf / "settings.json").read_text())
-        if (settings["configuration"] != statistical_config(config)
-                or settings["repeat"] != repeat or settings["run_id"] != run_id):
-            raise ValueError("Mixed experiment settings")
+        differences = [key for key, value in {"repeat": repeat, "run_id": run_id}.items()
+                       if settings[key] != value]
+        saved_config = settings["configuration"]
+        differences += [f"configuration.{key}" for key in sorted(expected_config.keys() | saved_config.keys())
+                        if expected_config.get(key) != saved_config.get(key)]
+        if differences:
+            raise ValueError(f"Mixed experiment settings in {leaf}: {', '.join(differences)}")
         outcome = json.loads((leaf / "outcome.json").read_text())
         if outcome["status"] != "completed" or outcome["completed"] != expected:
             raise ValueError(f"Incomplete repeat: {repeat}")
@@ -346,6 +353,30 @@ def aggregate_statistical(config, root, run_id):
     return means
 
 
+def plotting_repeats(config):
+    return config.get("plot_repeat_indices", list(range(
+        config["repeat_start"], config["repeat_start"] + config["repeats"])))
+
+
+def completed_repeats(config, root, run_id):
+    """Snapshot complete repeats in the requested range; never include partials."""
+    base = statistical_directory(config, root, run_id)
+    expected = len(statistical_grid(config)[1]) * len(config["initializations"])
+    selected = []
+    for repeat in plotting_repeats(config):
+        leaf = base / f"repeat_{repeat:03d}"
+        path = leaf / "outcome.json"
+        if not path.is_file():
+            continue
+        outcome = json.loads(path.read_text())
+        if (outcome.get("status") == "completed" and outcome.get("completed") == expected
+                and outcome.get("expected") == expected and (leaf / "summary.csv").is_file()):
+            selected.append(repeat)
+    if not selected:
+        raise ValueError(f"No completed repeats in {base}")
+    return selected
+
+
 def plot_statistical(config, root, run_id, output=None, *, ax=None):
     means = aggregate_statistical(config, root, run_id)
     axis, values = statistical_grid(config)
@@ -353,6 +384,12 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
     output = Path(output) if output else default
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "mean_mse.csv", means)
+    if "plot_repeat_indices" in config:
+        (output / "included_repeats.json").write_text(json.dumps(dict(
+            preliminary=True, run_id=run_id, regime=config["regime"],
+            sensing_mode=config["sensing_mode"], repeat_indices=plotting_repeats(config),
+            repeats=config["repeats"],
+        ), indent=2) + "\n")
     averaged = []
     for value in values:
         errors = [row["mean_amplitude_mse"] for row in means if row[axis] == value]
@@ -369,6 +406,8 @@ def plot_statistical(config, root, run_id, output=None, *, ax=None):
     if axis != "sigma_z2":
         dimensions.append(rf"\sigma_z^2={config['sigma_z2']:g}")
     title = METHOD_LABELS[config['paper_method']]
+    if "plot_repeat_indices" in config:
+        title = "Preliminary · " + title
     if axis == "L":
         title = f"{config['regime'].capitalize()} · " + title
     labels = {"L": "Number of looks L", "m": "Number of measurements m",
@@ -421,7 +460,7 @@ def statistical_iteration_means(config, root, run_id, values=None):
         sums = np.zeros((len(metrics), states))
         observed = np.zeros(states, dtype=int)
         capped = 0
-        for repeat in range(config["repeat_start"], config["repeat_start"] + config["repeats"]):
+        for repeat in plotting_repeats(config):
             for start in config["initializations"]:
                 path = base / f"repeat_{repeat:03d}/trajectories" / statistical_trace_name(axis, value, start)
                 with np.load(path) as trace:
@@ -470,7 +509,8 @@ def plot_statistical_iterations(config, root, run_id, output=None, values=None):
             ax.grid(True, alpha=.2)
         for ax in list(axes.flat)[len(means):]:
             ax.set_visible(False)
-        fig.suptitle(f"{METHOD_LABELS[config['paper_method']]} · {config['sensing_mode']} A · "
+        prefix = "Preliminary · " if "plot_repeat_indices" in config else ""
+        fig.suptitle(f"{prefix}{METHOD_LABELS[config['paper_method']]} · {config['sensing_mode']} A · "
                      f"{config['repeats']} repeats × {len(config['initializations'])} starts\n"
                      "Dashed: some early-stopped traces held at their final value")
         fig.tight_layout(rect=(0, 0, 1, .94))
@@ -490,7 +530,11 @@ def main():
     parser.add_argument("--iterations", action="store_true", help="Also plot saved statistical iteration histories")
     parser.add_argument("--sweep-values", type=float, nargs="+", help="Select sweep values for iteration plots")
     parser.add_argument("--historical", action="store_true")
+    parser.add_argument("--completed-only", action="store_true",
+                        help="Preliminary statistical plots using only completed repeats")
     args = parser.parse_args()
+    if args.completed_only and args.phase != "statistical":
+        parser.error("--completed-only requires --phase statistical")
     if args.phase == "statistical":
         if not args.run_id or args.historical:
             parser.error("Statistical plots require --run-id and saved experiment results")
@@ -503,7 +547,16 @@ def main():
                 raise FileNotFoundError(f"No statistical results in {base}")
             config = json.loads(settings[0].read_text())["configuration"]
             config["repeats"] = args.repeats
+            if args.completed_only:
+                selected = completed_repeats(config, args.results, args.run_id)
+                config["plot_repeat_indices"] = selected
+                config["repeats"] = len(selected)
+                print(f"{regime}/{args.sensing_mode}: using {len(selected)} completed repeats: {selected}")
             configs.append(config)
+        if args.completed_only and args.output is None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            args.output = (args.results / args.run_id / "statistical" / "figures"
+                           / "preliminary" / stamp / args.sensing_mode)
         sweep_axes = {statistical_grid(config)[0] for config in configs}
         if len(sweep_axes) != 1:
             raise ValueError("Cannot combine different sweep axes in one figure")
