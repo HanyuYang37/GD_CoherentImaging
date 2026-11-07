@@ -577,6 +577,8 @@ def main():
     parser.add_argument("--ensemble", choices=("gaussian", *SORS_ENSEMBLES),
                         help="Sensing distribution; sors_dct_scaled uses sqrt(n) times the unscaled DCT SORS matrix")
     parser.add_argument("--alpha", type=float)
+    parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
+                        help="Override the logarithmic PGD calibration grid for optimization runs")
     parser.add_argument("--calibration-run")
     parser.add_argument("--include-pgd-g", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
@@ -588,6 +590,15 @@ def main():
         config["sensing_mode"] = args.sensing_mode
     if args.ensemble is not None:
         config["ensemble"] = args.ensemble
+    if args.alpha_grid is not None:
+        if args.phase == "statistical":
+            parser.error("--alpha-grid applies only to calibration/evaluation")
+        start, stop, count = args.alpha_grid
+        if (not np.isfinite(args.alpha_grid).all() or not 0 < start < stop
+                or count < 2 or not count.is_integer()):
+            parser.error("--alpha-grid requires finite 0 < START < STOP and integer COUNT >= 2")
+        config["calibration"]["alpha_grid"] = dict(start=start, stop=stop, count=int(count))
+        config["calibration"]["alpha_candidates"] = np.geomspace(start, stop, int(count)).tolist()
     cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
     with threadpool_limits(limits=cpus):
         outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,

@@ -13,8 +13,17 @@ concurrency=${CONCURRENCY:-4}
 repeats=${REPEATS:-100}
 
 submit() {
+    local array_last=$1
+    shift
+    # Refine only scaled-DCT optimization; other ensembles and sweeps retain their grids.
+    if [[ $ensemble == sors_dct_scaled ]]; then
+        case "$1" in
+            configs/sors_ginsburg_tall.yaml) set -- "$@" --alpha-grid 0.01 0.5 25 ;;
+            configs/sors_ginsburg_fat.yaml) set -- "$@" --alpha-grid 0.01 2.0 25 ;;
+        esac
+    fi
     sbatch --mem="${JOB_MEMORY:-16G}" --time="${JOB_TIME:-04:00:00}" \
-        --array="0-$1%${concurrency}" scripts/experiment_ginsburg.sbatch "${@:2}" --ensemble "$ensemble"
+        --array="0-${array_last}%${concurrency}" scripts/experiment_ginsburg.sbatch "$@" --ensemble "$ensemble"
 }
 
 case "$stage" in
