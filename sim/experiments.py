@@ -12,7 +12,7 @@ from time import perf_counter
 import numpy as np
 import yaml
 
-from sim.data import SORS_ENSEMBLES, generate_dataset, sample_signal
+from sim.data import SORS_ENSEMBLES, SORS_WITHOUT_REPLACEMENT, generate_dataset, sample_signal, sample_sensing
 from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
 from sim.likelihood import prepare_tall_likelihood, prepare_tall_design, prefix_likelihoods, tall_loss_and_grad
@@ -380,6 +380,27 @@ def experiment_prefixes(config, A, y, looks, design=None):
     return prefix_likelihoods(A, y, config["sigma_z2"], config["k"], looks)
 
 
+def measurement_points(config, truth, A, latents, repeat):
+    """Use the correct DCT order at each m, sharing truth, speckle and noise.
+
+    Tall DCT order changes with m, so its matrices cannot be row prefixes
+    of the largest sensing matrix. Restart the sensing stream per point;
+    fat points remain nested because they share an n-row permutation.
+    """
+    w, z = latents
+    weights = w * xp.asarray(truth)
+    stream = np.random.SeedSequence([config["seed"], repeat]).spawn(2)[1]
+    for m in config["measurements"]:
+        point = dict(config, m=m)
+        sensing = A if m == A.shape[-2] else xp.asarray(sample_sensing(
+            config["n"], m, config["L"], np.random.default_rng(stream),
+            sensing_mode=config["sensing_mode"], ensemble=config["ensemble"]))
+        signal = ((sensing @ weights[..., None])[..., 0] if sensing.ndim == 3
+                  else weights @ sensing.T)
+        observations = signal + z[:, :m]
+        yield m, point, truth, sensing, observations, observation_likelihood(point, sensing, observations)
+
+
 def observation_likelihood(config, A, y, design=None):
     if config.get("ensemble") in SORS_ENSEMBLES:
         return next(experiment_prefixes(config, A, y, [config["L"]], design))[1]
@@ -520,18 +541,23 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
         return output
     write_outcome(output, "running", completed, len(paths))
     try:
+        changing_basis = axis == "m" and config.get("ensemble") in SORS_WITHOUT_REPLACEMENT
         dataset = generate_dataset(
             **{key: config[key] for key in ("x_min", "x_max", "n", "seed")},
             sigma_z2=1.0 if axis == "sigma_z2" else config["sigma_z2"],
             k=max(values) if axis == "k" else config["k"],
             m=max(values) if axis == "m" else config["m"],
             L=max(values) if axis == "L" else config["L"],
-            repeat_index=repeat, sensing_mode=config["sensing_mode"], return_latents=axis in ("k", "sigma_z2"),
+            repeat_index=repeat, sensing_mode=config["sensing_mode"],
+            return_latents=axis in ("k", "sigma_z2") or changing_basis,
             ensemble=config.get("ensemble", "gaussian"),
         )
         truth, A, y = dataset[:3]
         A, y = xp.asarray(A), xp.asarray(y)
-        if axis in ("k", "sigma_z2"):
+        if changing_basis:
+            latents = tuple(xp.asarray(value) for value in dataset[3:])
+            points = measurement_points(config, truth, A, latents, repeat)
+        elif axis in ("k", "sigma_z2"):
             latents = tuple(xp.asarray(value) for value in dataset[3:])
             points = (complexity_points(config, A, latents, repeat) if axis == "k"
                       else noise_points(config, truth, A, latents))
@@ -575,7 +601,7 @@ def main():
     parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
     parser.add_argument("--ensemble", choices=("gaussian", *SORS_ENSEMBLES),
-                        help="Sensing distribution; sors_dct_scaled uses sqrt(n) times the unscaled DCT SORS matrix")
+                        help="DCT *_wor samples without replacement from order max(m,n); scaled variants preserve E[A.T A]=m I")
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
                         help="Override the logarithmic PGD calibration grid for optimization runs")

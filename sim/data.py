@@ -3,16 +3,20 @@
 import numpy as np
 
 
-SORS_ENSEMBLES = ("sors_dct", "sors_dct_scaled")
+SORS_WITHOUT_REPLACEMENT = ("sors_dct_wor", "sors_dct_scaled_wor")
+SORS_ENSEMBLES = ("sors_dct", "sors_dct_scaled", *SORS_WITHOUT_REPLACEMENT)
 
 
 def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian"):
-    """Draw Gaussian A or A=HD with iid DCT-II rows and column signs.
+    """Draw Gaussian A or a signed submatrix of an orthonormal DCT-II.
 
     SORS uses the orthonormal DCT-II (Delta=sqrt(2)), sampling rows with
     replacement, including when m>n. sors_dct is unscaled; sors_dct_scaled
     uses sqrt(n) HD, giving E[A.T A] = m I, as for unit-variance Gaussian A.
-    Each varying look draws independent row indices and a fresh diagonal D.
+    The *_wor variants instead use a q=max(m,n) DCT: choose m distinct
+    rows and, when m>n, n distinct random columns. Scaled *_wor uses
+    sqrt(q), preserving E[A.T A]=m I (exactly m I for m>=n).
+    Each varying look independently draws the indices and column signs.
     """
     if sensing_mode not in ("fixed", "varying"):
         raise ValueError("sensing_mode must be fixed or varying")
@@ -20,16 +24,22 @@ def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian")
     if ensemble == "gaussian":
         return rng.standard_normal(shape, dtype=np.float64)
     if ensemble not in SORS_ENSEMBLES:
-        raise ValueError("ensemble must be gaussian, sors_dct, or sors_dct_scaled")
+        raise ValueError(f"ensemble must be gaussian or one of {SORS_ENSEMBLES}")
     from scipy.fft import dct
-    F = dct(np.eye(n), type=2, norm="ortho", axis=0)
-    if ensemble == "sors_dct_scaled":
-        F *= np.sqrt(n)
+    without_replacement = ensemble in SORS_WITHOUT_REPLACEMENT
+    q = max(m, n) if without_replacement else n
+    F = dct(np.eye(q), type=2, norm="ortho", axis=0)
+    if ensemble in ("sors_dct_scaled", "sors_dct_scaled_wor"):
+        F *= np.sqrt(q)
     A = np.empty(shape, dtype=np.float64)
     for matrix in ([A] if sensing_mode == "fixed" else A):
-        rows = rng.integers(n, size=m)
+        if without_replacement:
+            rows = rng.permutation(q)[:m]
+            columns = rng.choice(q, size=n, replace=False) if m > n else np.arange(n)
+        else:
+            rows, columns = rng.integers(n, size=m), np.arange(n)
         signs = 2 * rng.integers(2, size=n) - 1
-        matrix[:] = F[rows] * signs
+        matrix[:] = F[np.ix_(rows, columns)] * signs
     return A
 
 
