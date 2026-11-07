@@ -23,10 +23,8 @@ if [[ $phase == statistical || $phase == preliminary ]]; then
             python -m sim.plot_results "$@"
         fi
     }
-    for mode in fixed varying; do
-        plot_sweep --phase statistical --run-id "${prefix}_l" \
-            --sensing-mode "$mode" --repeats "$repeats" --iterations
-    done
+    plot_sweep --phase statistical --run-id "${prefix}_l" \
+        --sensing-mode varying --repeats "$repeats" --iterations
     for axis in m k noise; do
         plot_sweep --phase statistical --run-id "${prefix}_${axis}" \
             --sensing-mode varying --repeats "$repeats" --iterations

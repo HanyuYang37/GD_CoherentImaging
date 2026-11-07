@@ -46,12 +46,9 @@ case "$stage" in
         ;;
     statistical)
         for regime in tall fat; do
-            # L has both shared sensing and independent sensing across looks.
-            for mode in fixed varying; do
-                submit "$((repeats - 1))" "configs/l_sweep_${regime}.yaml" --phase statistical \
-                    --run-id "${prefix}_l" --sensing-mode "$mode" \
-                    --repeats "$repeats" --resume
-            done
+            submit "$((repeats - 1))" "configs/l_sweep_${regime}.yaml" --phase statistical \
+                --run-id "${prefix}_l" --sensing-mode varying \
+                --repeats "$repeats" --resume
             for axis in m k noise; do
                 submit "$((repeats - 1))" "configs/${axis}_sweep_${regime}.yaml" --phase statistical \
                     --run-id "${prefix}_${axis}" \
