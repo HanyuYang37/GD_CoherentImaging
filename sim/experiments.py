@@ -12,7 +12,7 @@ from time import perf_counter
 import numpy as np
 import yaml
 
-from sim.data import generate_dataset, sample_signal
+from sim.data import SORS_ENSEMBLES, generate_dataset, sample_signal
 from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
 from sim.likelihood import prepare_tall_likelihood, prepare_tall_design, prefix_likelihoods, tall_loss_and_grad
@@ -300,7 +300,7 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         # Share the exact tall reduction across all methods, alphas and starts.
         prepared = None
         evaluate = None
-        if config.get("ensemble") == "sors_dct":
+        if config.get("ensemble") in SORS_ENSEMBLES:
             evaluate = observation_likelihood(config, A, y)
         elif config["regime"] == "tall":
             prepared = prepare_tall_likelihood(A, y, config["sigma_z2"])
@@ -375,13 +375,13 @@ def statistical_points(config, A, y):
 
 
 def experiment_prefixes(config, A, y, looks, design=None):
-    if config.get("ensemble") == "sors_dct":
+    if config.get("ensemble") in SORS_ENSEMBLES:
         return projected_prefix_likelihoods(A, y, config["sigma_z2"], config["k"], looks, design=design)
     return prefix_likelihoods(A, y, config["sigma_z2"], config["k"], looks)
 
 
 def observation_likelihood(config, A, y, design=None):
-    if config.get("ensemble") == "sors_dct":
+    if config.get("ensemble") in SORS_ENSEMBLES:
         return next(experiment_prefixes(config, A, y, [config["L"]], design))[1]
     if design is None:
         return next(prefix_likelihoods(A, y, config["sigma_z2"], config["k"], [config["L"]]))[1]
@@ -394,7 +394,7 @@ def noise_points(config, truth, A, latents):
     w, z = latents
     weights = w * xp.asarray(truth)
     signal = (A @ weights[..., None])[..., 0] if A.ndim == 3 else weights @ A.T
-    sors = config.get("ensemble") == "sors_dct"
+    sors = config.get("ensemble") in SORS_ENSEMBLES
     design = (prepare_projected_design(A) if sors else
               prepare_tall_design(A, 1.0) if A.ndim == 3 and config["m"] >= config["n"] else None)
     for variance in config["noise_variances"]:
@@ -411,7 +411,7 @@ def complexity_points(config, A, latents, repeat):
     """Change block complexity while sharing A, speckle and additive noise."""
     w, z = latents
     sigma = config["sigma_z2"]
-    design = (prepare_projected_design(A) if config.get("ensemble") == "sors_dct" else
+    design = (prepare_projected_design(A) if config.get("ensemble") in SORS_ENSEMBLES else
               prepare_tall_design(A, sigma) if A.ndim == 3 and config["m"] >= config["n"] else None)
     signal_stream = np.random.SeedSequence([config["seed"], repeat]).spawn(1)[0]
     for k in config["blocks"]:
@@ -574,8 +574,8 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
-    parser.add_argument("--ensemble", choices=("gaussian", "sors_dct"),
-                        help="Sensing distribution; SORS uses unscaled orthonormal DCT-II rows")
+    parser.add_argument("--ensemble", choices=("gaussian", *SORS_ENSEMBLES),
+                        help="Sensing distribution; sors_dct_scaled uses sqrt(n) times the unscaled DCT SORS matrix")
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--calibration-run")
     parser.add_argument("--include-pgd-g", action="store_true")

@@ -2,13 +2,19 @@
 # Run from the repository root. Each array element is one dataset/repeat.
 set -euo pipefail
 stage=${1:?Usage: bash scripts/sors_ginsburg.sh calibration|evaluation|statistical|plot-calibration|plot-evaluation|plot-statistical|plot-preliminary [tall-alpha fat-alpha]}
-prefix=${RUN_PREFIX:-sors_dct_20261106}
+ensemble=${ENSEMBLE:-sors_dct}
+case "$ensemble" in
+    sors_dct) default_prefix=sors_dct_20261106 ;;
+    sors_dct_scaled) default_prefix=sors_dct_scaled_20261107 ;;
+    *) echo "ENSEMBLE must be sors_dct or sors_dct_scaled" >&2; exit 2 ;;
+esac
+prefix=${RUN_PREFIX:-$default_prefix}
 concurrency=${CONCURRENCY:-4}
 repeats=${REPEATS:-100}
 
 submit() {
     sbatch --mem="${JOB_MEMORY:-16G}" --time="${JOB_TIME:-04:00:00}" \
-        --array="0-$1%${concurrency}" scripts/experiment_ginsburg.sbatch "${@:2}"
+        --array="0-$1%${concurrency}" scripts/experiment_ginsburg.sbatch "${@:2}" --ensemble "$ensemble"
 }
 
 case "$stage" in
@@ -34,12 +40,12 @@ case "$stage" in
             # L has both shared sensing and independent sensing across looks.
             for mode in fixed varying; do
                 submit "$((repeats - 1))" "configs/l_sweep_${regime}.yaml" --phase statistical \
-                    --run-id "${prefix}_l" --sensing-mode "$mode" --ensemble sors_dct \
+                    --run-id "${prefix}_l" --sensing-mode "$mode" \
                     --repeats "$repeats" --resume
             done
             for axis in m k noise; do
                 submit "$((repeats - 1))" "configs/${axis}_sweep_${regime}.yaml" --phase statistical \
-                    --run-id "${prefix}_${axis}" --ensemble sors_dct \
+                    --run-id "${prefix}_${axis}" \
                     --repeats "$repeats" --resume
             done
         done

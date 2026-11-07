@@ -3,11 +3,15 @@
 import numpy as np
 
 
+SORS_ENSEMBLES = ("sors_dct", "sors_dct_scaled")
+
+
 def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian"):
     """Draw Gaussian A or A=HD with iid DCT-II rows and column signs.
 
     SORS uses the orthonormal DCT-II (Delta=sqrt(2)), sampling rows with
-    replacement, including when m>n. No additional normalization is applied.
+    replacement, including when m>n. sors_dct is unscaled; sors_dct_scaled
+    uses sqrt(n) HD, giving E[A.T A] = m I, as for unit-variance Gaussian A.
     Each varying look draws independent row indices and a fresh diagonal D.
     """
     if sensing_mode not in ("fixed", "varying"):
@@ -15,10 +19,12 @@ def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian")
     shape = (m, n) if sensing_mode == "fixed" else (L, m, n)
     if ensemble == "gaussian":
         return rng.standard_normal(shape, dtype=np.float64)
-    if ensemble != "sors_dct":
-        raise ValueError("ensemble must be gaussian or sors_dct")
+    if ensemble not in SORS_ENSEMBLES:
+        raise ValueError("ensemble must be gaussian, sors_dct, or sors_dct_scaled")
     from scipy.fft import dct
     F = dct(np.eye(n), type=2, norm="ortho", axis=0)
+    if ensemble == "sors_dct_scaled":
+        F *= np.sqrt(n)
     A = np.empty(shape, dtype=np.float64)
     for matrix in ([A] if sensing_mode == "fixed" else A):
         rows = rng.integers(n, size=m)
