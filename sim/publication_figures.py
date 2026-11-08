@@ -78,40 +78,62 @@ def export_sweep(root, run_id, matrix, ensemble, axis, regime, repeats, iteratio
     return series, diagnostics
 
 
-def export_optimization(root, run_id, matrix, ensemble, datasets):
-    phase = root/run_id/"evaluation"
-    results = {}
-    for regime in REGIMES:
-        base = phase/regime
-        aggregate = base/"aggregate"
-        if aggregate.is_dir():
-            results[regime] = load_aggregate(aggregate)
-            continue
-        leaves = sorted(base.glob("dataset_*"))
-        # A future or still-running evaluation is reported as missing, not averaged partially.
-        if len(leaves) != datasets:
-            return [], f"{matrix} optimization: {base} has {len(leaves)}/{datasets} dataset directories"
-        for leaf in leaves:
-            outcome = leaf/"outcome.json"
-            if not outcome.is_file() or json.loads(outcome.read_text()).get("status") != "completed":
-                return [], f"{matrix} optimization: incomplete {leaf}"
-        results[regime] = load_datasets(base, "evaluation")
+def optimization_result(root, run_id, regime, datasets, methods=None):
+    base = root/run_id/"evaluation"/regime
+    if (base/"aggregate").is_dir():
+        return load_aggregate(base/"aggregate"), None
+    leaves = sorted(base.glob("dataset_*"))
+    if len(leaves) != datasets:
+        return None, f"{base} has {len(leaves)}/{datasets} dataset directories"
+    for leaf in leaves:
+        outcome = leaf/"outcome.json"
+        if not outcome.is_file() or (methods is None
+                and json.loads(outcome.read_text()).get("status") != "completed"):
+            return None, f"incomplete {leaf}"
+    return load_datasets(base, "evaluation", methods=methods), None
+
+
+def export_optimization(root, run_id, matrix, ensemble, datasets, pgd_overrides=None):
     series = []
-    for regime, result in results.items():
+    for regime in REGIMES:
+        method = "alg1" if regime == "tall" else "alg2"
+        retained = [method] if regime in (pgd_overrides or {}) else None
+        result, missing = optimization_result(root, run_id, regime, datasets, methods=retained)
+        if missing:
+            return [], f"{matrix} optimization: {missing}"
         settings, means = result["settings"], result["means"]
         config = settings["configuration"]
         verify_ensemble(config, ensemble)
         if settings["datasets"] != datasets or config["evaluation"]["updates"] != 100:
-            raise ValueError(f"Expected {datasets} datasets and 100 optimization updates: {phase}")
-        method = "alg1" if regime == "tall" else "alg2"
+            raise ValueError(f"Expected {datasets} datasets and 100 optimization updates: {run_id}/{regime}")
         for name in (method, "pgd"):
+            source_run = (pgd_overrides or {}).get(regime, run_id) if name == "pgd" else run_id
+            source = result
+            if source_run != run_id:
+                source, missing = optimization_result(root, source_run, regime, datasets)
+                if missing:
+                    return [], f"{matrix} PGD override: {missing}"
+                other = source["settings"]["configuration"]
+                verify_ensemble(other, ensemble)
+                # Only the PGD step, calibration grid/reference, and evaluated methods may differ.
+                keys = ("regime", "dtype", "n", "m", "L", "k", "sigma_z2", "seed",
+                        "x_min", "x_max", "initializations", "nonconstant_initialization")
+                if (any(config.get(k) != other.get(k) for k in keys)
+                        or config.get("sensing_mode", "varying") != other.get("sensing_mode", "varying")
+                        or source["settings"]["datasets"] != datasets
+                        or any(config["evaluation"][k] != other["evaluation"][k]
+                               for k in ("updates", "repeat_indices"))):
+                    raise ValueError(f"PGD override must use the same evaluation data and updates: {source_run}")
+            settings, means = source["settings"], source["means"]
+            source_config = settings["configuration"]
             alpha = settings["selected_alpha"] if name == "pgd" else None
             values = np.mean([means[name, alpha, start][:, 0]
-                              for start in config["initializations"]], axis=0)
+                              for start in source_config["initializations"]], axis=0)
             series.append(checked_series(dict(kind="optimization", matrix=matrix,
                 regime=regime, method=name, x=list(range(len(values))), y=values.tolist(),
-                config=config, datasets=datasets, starts=len(config["initializations"]),
-                selected_alpha=alpha, source=str(phase/regime))))
+                config=source_config, datasets=datasets, starts=len(source_config["initializations"]),
+                selected_alpha=alpha, calibration_run=settings.get("calibration_run"),
+                source=str(root/source_run/"evaluation"/regime))))
     return series, None
 
 
@@ -185,7 +207,8 @@ def export_data(args):
                 bundle["iterations"].extend(diagnostics)
                 print(f"Exported {matrix} {axis} {regime}", flush=True)
         rows, missing = export_optimization(args.results, source["optimization"], matrix,
-                                            source["ensemble"], 100)
+                                            source["ensemble"], 100,
+                                            source.get("optimization_pgd_overrides"))
         bundle["series"].extend(rows)
         if missing:
             bundle["missing"].append(missing)

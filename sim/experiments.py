@@ -606,10 +606,17 @@ def main():
     parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
                         help="Override the logarithmic PGD calibration grid for optimization runs")
     parser.add_argument("--calibration-run")
+    parser.add_argument("--methods", nargs="+", choices=("alg1", "alg2", "pgd"),
+                        help="Evaluate only the selected methods from the configuration")
     parser.add_argument("--include-pgd-g", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.methods is not None:
+        if (args.phase != "evaluation" or len(set(args.methods)) != len(args.methods)
+                or not set(args.methods) <= set(config["evaluation"]["methods"])):
+            parser.error("--methods requires evaluation and distinct configured methods")
+        config["evaluation"]["methods"] = args.methods
     if args.repeats is not None:
         config["repeats"] = args.repeats
     if args.sensing_mode is not None:

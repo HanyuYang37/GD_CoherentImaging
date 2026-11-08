@@ -26,12 +26,14 @@ METRICS = ("amplitude_mse", "loss", "pg_residual", "rms_change")
 LABELS = ("Mean amplitude MSE", "Mean likelihood", "Mean PG residual", "Mean RMS iterate change")
 
 
-def read_iterations(path, updates, phase=None):
+def read_iterations(path, updates, phase=None, methods=None):
     """Read complete curves keyed by (repeat, method, alpha, initialization)."""
     grouped = {}
     with Path(path).open() as handle:
         for row in csv.DictReader(handle):
             if phase is not None and row.get("phase", phase) != phase:
+                continue
+            if methods is not None and row["method"] not in methods:
                 continue
             alpha = float(row["alpha"]) if row["alpha"] else None
             key = (int(row.get("repeat", 0)), row["method"], alpha, row["initialization"])
@@ -67,8 +69,10 @@ def trajectory_pairs(settings):
     return [(method, settings["selected_alpha"] if method in ("pgd", "pgd_g") else None) for method in methods]
 
 
-def load_datasets(directory, phase):
+def load_datasets(directory, phase, methods=None):
     """Check dataset/trajectory completeness, then average the saved metric curves."""
+    if methods is not None and (phase != "evaluation" or not methods):
+        raise ValueError("Method-filtered loading requires evaluation and selected methods")
     directory = Path(directory)
     datasets, curves, common = set(), {}, None
     for leaf in sorted(directory.glob("dataset_*")):
@@ -90,15 +94,22 @@ def load_datasets(directory, phase):
         common = identity
         repeat = repeats[index]
         pairs = trajectory_pairs(settings)
+        if methods is not None and not set(methods) <= {method for method, _ in pairs}:
+            raise ValueError("Selected method is absent from the saved evaluation")
         expected = {f"{phase}_r{repeat}_{i}_{method}_{start}": (repeat, method, alpha, start)
                     for i, (method, alpha) in enumerate(pairs) for start in config["initializations"]}
+        ignored = {key for key, (_, method, _, _) in expected.items()
+                   if methods is not None and method not in methods}
+        expected = {key: value for key, value in expected.items() if key not in ignored}
         outcome = json.loads((leaf / "outcome.json").read_text())
-        if outcome["status"] != "completed" or outcome["completed"] != len(expected):
+        if methods is None and (outcome["status"] != "completed" or outcome["completed"] != len(expected)):
             raise ValueError("Incomplete dataset")
         summaries = set()
         with (leaf / "trajectories.csv").open() as handle:
             for row in csv.DictReader(handle):
                 key = row["trajectory"]
+                if key in ignored:
+                    continue
                 if key in summaries or key not in expected:
                     raise ValueError("Duplicate or unexpected trajectory")
                 summaries.add(key)
@@ -106,7 +117,7 @@ def load_datasets(directory, phase):
                     raise ValueError("Incomplete trajectory")
         if summaries != set(expected):
             raise ValueError("Missing trajectories")
-        saved = read_iterations(leaf / "iterations.csv", config[phase]["updates"], phase)
+        saved = read_iterations(leaf / "iterations.csv", config[phase]["updates"], phase, methods)
         if set(saved) != set(expected.values()):
             raise ValueError("Missing or unexpected trajectory curves")
         curves.update(saved)
@@ -114,6 +125,11 @@ def load_datasets(directory, phase):
         raise ValueError("Missing datasets")
     settings = dict(common, status="completed", datasets=len(datasets),
                     final_iteration=common["configuration"][phase]["updates"], alpha_selection="manual")
+    if methods is not None:
+        config = settings["configuration"]
+        settings["configuration"] = dict(config, evaluation=dict(config["evaluation"],
+            methods=[method for method in config["evaluation"]["methods"] if method in methods]))
+        settings["include_pgd_g"] = "pgd_g" in methods
     return dict(settings=settings, means=average_curves(curves))
 
 

@@ -22,6 +22,9 @@
   "rademacher": {
     "ensemble": "rademacher",
     "optimization": "rademacher_sigma16_20261108_optimization",
+    "optimization_pgd_overrides": {
+      "fat": "rademacher_sigma16_fat_pgd_20261109_optimization"
+    },
     "sweeps": {}
   }
 }
