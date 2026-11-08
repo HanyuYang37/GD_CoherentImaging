@@ -10,7 +10,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.ticker import LogLocator, NullFormatter, StrMethodFormatter
+from matplotlib.ticker import FixedLocator, LogLocator, NullFormatter, StrMethodFormatter
 import numpy as np
 
 from sim.experiments import statistical_config, statistical_directory, statistical_grid, statistical_trace_name, write_csv
@@ -288,9 +288,13 @@ def plot_mean(results, *, average_starts=False, metric="amplitude_mse"):
             title += f" × {len(config['initializations'])} starts"
         ax.set(xlabel="Update", yscale="log" if metric in ("amplitude_mse", "pg_residual") else "linear",
                xlim=(0, config["evaluation"]["updates"]),
-               title=title + f"\nn={config['n']}, m={config['m']}; PGD alpha={settings['selected_alpha']:g}")
+               title=title + f"\nn={config['n']}, m={config['m']}")
         ax.grid(axis="y", which="major", color="#dddddd", linewidth=.6)
         ax.spines[["top", "right"]].set_visible(False)
+    if metric == "amplitude_mse":
+        ticks = axes[0].get_yticks()
+        axes[0].yaxis.set_major_locator(FixedLocator(
+            ticks[~np.isclose(ticks, 0.1, rtol=1e-12, atol=0)]))
     axes[0].set_ylabel(ylabel)
     if metric == "loss":
         axes[1].set_ylabel(ylabel)

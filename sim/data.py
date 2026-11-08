@@ -1,4 +1,4 @@
-"""Real coherent-imaging data with Gaussian or Definition 3.2 SORS sensing."""
+"""Real coherent-imaging data with Gaussian, Rademacher, or SORS sensing."""
 
 import numpy as np
 
@@ -8,7 +8,10 @@ SORS_ENSEMBLES = ("sors_dct", "sors_dct_scaled", *SORS_WITHOUT_REPLACEMENT)
 
 
 def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian"):
-    """Draw Gaussian A or a signed submatrix of an orthonormal DCT-II.
+    """Draw Gaussian, iid unscaled Rademacher, or signed DCT-II sensing.
+
+    Rademacher entries independently take -1 or +1 with equal probability,
+    with no dimension normalization, matching unit-variance Gaussian A.
 
     SORS uses the orthonormal DCT-II (Delta=sqrt(2)), sampling rows with
     replacement, including when m>n. sors_dct is unscaled; sors_dct_scaled
@@ -23,8 +26,10 @@ def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian")
     shape = (m, n) if sensing_mode == "fixed" else (L, m, n)
     if ensemble == "gaussian":
         return rng.standard_normal(shape, dtype=np.float64)
+    if ensemble == "rademacher":
+        return (2 * rng.integers(2, size=shape) - 1).astype(np.float64)
     if ensemble not in SORS_ENSEMBLES:
-        raise ValueError(f"ensemble must be gaussian or one of {SORS_ENSEMBLES}")
+        raise ValueError(f"ensemble must be gaussian, rademacher, or one of {SORS_ENSEMBLES}")
     from scipy.fft import dct
     without_replacement = ensemble in SORS_WITHOUT_REPLACEMENT
     q = max(m, n) if without_replacement else n

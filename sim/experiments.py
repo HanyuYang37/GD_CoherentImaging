@@ -600,8 +600,8 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
     parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
-    parser.add_argument("--ensemble", choices=("gaussian", *SORS_ENSEMBLES),
-                        help="DCT *_wor samples without replacement from order max(m,n); scaled variants preserve E[A.T A]=m I")
+    parser.add_argument("--ensemble", choices=("gaussian", "rademacher", *SORS_ENSEMBLES),
+                        help="Rademacher uses iid unscaled +/-1 entries. DCT *_wor samples without replacement from order max(m,n); scaled variants preserve E[A.T A]=m I")
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
                         help="Override the logarithmic PGD calibration grid for optimization runs")
