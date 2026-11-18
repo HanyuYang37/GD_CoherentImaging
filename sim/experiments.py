@@ -66,8 +66,9 @@ def trajectory_metrics(trace, x_star, lower, upper):
 
 
 def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
-                      iteration_writer, summary_writer, *, prepared_tall=None, loss_grad=None):
-    """Run one fresh trajectory, save its returned states, and report failures.
+                      iteration_writer, summary_writer, *, prepared_tall=None, loss_grad=None,
+                      prefix_trace=None):
+    """Run or extend one trajectory, save its states, and report failures.
 
     A (L,m,n) and y (L,m) are reused unchanged. x_star (n,) is used only
     outside run_pgd. A failed solver call exposes no partial state history.
@@ -75,15 +76,22 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     error = ""
     start = perf_counter()
     try:
+        continued = len(prefix_trace["s"]) - 1 if prefix_trace is not None else 0
+        if prefix_trace is not None:
+            s0 = prefix_trace["s"][-1]
         trace = run_pgd(
             s0.copy(), A, y, sigma_z2=config["sigma_z2"], k=config["k"],
-            x_min=config["x_min"], x_max=config["x_max"], T=updates,
+            x_min=config["x_min"], x_max=config["x_max"], T=updates - continued,
             method=identifiers["method"], alpha=identifiers["alpha"],
             prepared_tall=prepared_tall,
             loss_grad=loss_grad,
         )
         # Copy completed histories once; this also waits for CUDA work to finish.
         trace = {name: to_numpy(values) for name, values in trace.items()}
+        if prefix_trace is not None:
+            # Keep the saved boundary state/metrics exactly once, at their original index.
+            trace = {name: np.concatenate((prefix_trace[name], values[1:]), axis=0)
+                     for name, values in trace.items()}
     except (np.linalg.LinAlgError, FloatingPointError, ValueError, RuntimeError) as exc:
         # Retain numerical failures; do not retry or change the algorithm.
         trace = {"s": np.empty((0, config["n"])), "loss": np.empty(0),
@@ -112,6 +120,48 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     summary_writer.writerow(summary)
     print(f"{config['regime']} {identifiers['trajectory']}: {status}, {elapsed:.2f}s", flush=True)
     return summary
+
+
+def extension_traces(source, settings):
+    """Read compatible completed source traces; missing histories are replayed from seeds."""
+    if not source.exists():
+        return {}
+    saved = json.loads((source / "settings.json").read_text())
+    config = settings["configuration"]
+    old_config = saved["configuration"]
+    updates = old_config["evaluation"]["updates"]
+    extended = dict(old_config, evaluation=dict(old_config["evaluation"],
+                                               updates=config["evaluation"]["updates"]))
+    identity = ("phase", "dataset_index", "repeat_index", "selected_alpha", "calibration_run", "include_pgd_g")
+    if (extended != config or updates >= config["evaluation"]["updates"]
+            or saved["run_id"] != settings["extend_from"]
+            or any(saved[key] != settings[key] for key in identity)):
+        raise ValueError("Extension requires the original configuration, alpha and calibration reference")
+    if not all((source / name).is_file() for name in ("trajectories.csv", "iterations.csv")):
+        return {}
+    metrics = {}
+    with (source / "iterations.csv").open() as handle:
+        for row in csv.DictReader(handle):
+            metrics.setdefault(row["trajectory"], []).append(row)
+    traces = {}
+    with (source / "trajectories.csv").open() as handle:
+        for row in csv.DictReader(handle):
+            if None in row.values() or row["status"] != "completed":
+                continue
+            name = row["trajectory"]
+            path = source / row["trace_file"]
+            rows = metrics.get(name, [])
+            if (not path.is_file()
+                    or int(row["recorded_states"]) != updates + 1
+                    or [int(r["iteration"]) for r in rows] != list(range(updates + 1))):
+                continue
+            with np.load(path) as trace:
+                states = trace["s"]
+            if states.shape != (updates + 1, config["n"]):
+                raise ValueError(f"Invalid source state history: {path}")
+            traces[name] = dict(s=states, **{key: np.array([float(r[key]) for r in rows])
+                                           for key in ("loss", "pg_residual")})
+    return traces
 
 
 def load_config(path):
@@ -224,8 +274,10 @@ def resume_trajectories(output, expected, updates):
 
 
 def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_run=None,
-                include_pgd_g=False, resume=False):
+                include_pgd_g=False, resume=False, extend_from=None):
     """Generate one dataset, prepare once, and record its unfinished trajectories."""
+    if extend_from and (phase != "evaluation" or config["regime"] != "fat" or extend_from == run_id):
+        raise ValueError("Extension requires fat evaluation and a separate destination run")
     if phase == "statistical":
         output = run_statistical_dataset(config, root, run_id, index, resume=resume)
         return json.loads((output / "outcome.json").read_text())
@@ -243,6 +295,11 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         config, run_id=run_id, phase=phase, index=index, repeat=repeat,
         alpha=alpha, calibration_run=calibration_run, include_pgd_g=include_pgd_g,
     )
+    prefixes = {}
+    if extend_from:
+        settings["extend_from"] = extend_from
+        source = phase_path(root, extend_from, phase, config["regime"]) / output.name
+        prefixes = extension_traces(source, settings)
     expected = {f"{phase}_r{repeat}_{i}_{method}_{start}"
                 for i, (method, _) in enumerate(pairs) for start in config["initializations"]}
     resuming = resume and output.exists()
@@ -250,7 +307,8 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
         saved = json.loads((output / "settings.json").read_text())
         identity = ("configuration", "run_id", "phase", "dataset_index", "repeat_index",
                     "selected_alpha", "calibration_run", "include_pgd_g")
-        if any(saved[key] != settings[key] for key in identity):
+        if (any(saved[key] != settings[key] for key in identity)
+                or saved.get("extend_from") != extend_from):
             raise ValueError("Resume requires the original configuration, alpha and calibration reference")
         completed = resume_trajectories(output, expected, config[phase]["updates"])
         print(f"{config['regime']} resume: keeping {len(completed)}/{len(expected)} trajectories", flush=True)
@@ -330,7 +388,12 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
                         config[phase]["updates"], iteration_writer, summary_writer,
                         prepared_tall=prepared,
                         loss_grad=evaluate,
+                        prefix_trace=prefixes.get(identifiers["trajectory"]),
                     )
+                    if extend_from:
+                        prefix = prefixes.get(identifiers["trajectory"])
+                        continued = len(prefix["s"]) - 1 if prefix is not None else 0
+                        print(f"  continued from update {continued} of {extend_from}", flush=True)
                     iterations.flush()
                     summaries.flush()
                     if summary["status"] == "completed":
@@ -606,12 +669,18 @@ def main():
     parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
                         help="Override the logarithmic PGD calibration grid for optimization runs")
     parser.add_argument("--calibration-run")
+    parser.add_argument("--updates", type=int, help="Override the evaluation update count")
+    parser.add_argument("--extend-from", help="Reuse fat evaluation histories from this run in a new run")
     parser.add_argument("--methods", nargs="+", choices=("alg1", "alg2", "pgd"),
                         help="Evaluate only the selected methods from the configuration")
     parser.add_argument("--include-pgd-g", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.updates is not None:
+        if args.phase != "evaluation" or args.updates <= 0:
+            parser.error("--updates requires evaluation and a positive update count")
+        config["evaluation"]["updates"] = args.updates
     if args.methods is not None:
         if (args.phase != "evaluation" or len(set(args.methods)) != len(args.methods)
                 or not set(args.methods) <= set(config["evaluation"]["methods"])):
@@ -636,7 +705,8 @@ def main():
     with threadpool_limits(limits=cpus):
         outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,
                               alpha=args.alpha, calibration_run=args.calibration_run,
-                              include_pgd_g=args.include_pgd_g, resume=args.resume)
+                              include_pgd_g=args.include_pgd_g, resume=args.resume,
+                              extend_from=args.extend_from)
     if outcome["status"] != "completed":
         raise SystemExit("Dataset incomplete; completed trajectories retained")
 

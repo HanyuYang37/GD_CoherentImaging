@@ -17,12 +17,13 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import numpy as np
 
-from sim.experiments import statistical_grid
+from sim.experiments import statistical_grid, write_csv
 from sim.plot_results import (aggregate_statistical, load_aggregate, load_datasets,
                               plotting_repeats, statistical_iteration_means)
 
 
 REGIMES = ("tall", "fat")
+MATRICES = ("gaussian", "rademacher", "sors")
 AXES = ("sigma_z2", "L", "k", "m")
 
 
@@ -135,6 +136,199 @@ def export_optimization(root, run_id, matrix, ensemble, datasets, pgd_overrides=
                 selected_alpha=alpha, calibration_run=settings.get("calibration_run"),
                 source=str(root/source_run/"evaluation"/regime))))
     return series, None
+
+
+def write_export(bundle, output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x") as handle:
+        json.dump(bundle, handle, indent=2, allow_nan=False)
+        handle.write("\n")
+    print(f"Saved {output}")
+
+
+def export_optimization_data(args):
+    """Export Figure 1 alone, requiring all six completed evaluations."""
+    bundle = dict(schema_version=1, created_at_utc=datetime.now(timezone.utc).isoformat(),
+                  source_root=str(args.results.resolve()), sources={}, series=[],
+                  notes=["100 evaluation datasets, all four starts, 100 updates."])
+    for matrix in MATRICES:
+        ensemble = "sors_dct_scaled_wor" if matrix == "sors" else matrix
+        run_id = f"{args.run_prefix}_{matrix}_optimization"
+        rows, missing = export_optimization(args.results, run_id, matrix, ensemble, 100)
+        if missing:
+            raise ValueError(missing)
+        bundle["sources"][matrix] = dict(ensemble=ensemble, optimization=run_id)
+        bundle["series"].extend(rows)
+        print(f"Exported {matrix} optimization", flush=True)
+    write_export(bundle, args.output)
+
+
+def plot_optimization_data(args):
+    """Render the publication 2x3 Figure 1 without any sweep data."""
+    bundle = json.loads(args.data.read_text())
+    if bundle["schema_version"] != 1:
+        raise ValueError("Unsupported publication data schema")
+    series = [s for s in bundle["series"] if s["kind"] == "optimization"]
+    if len(series) != 12:
+        raise ValueError("Expected 12 optimization curves for the six Figure 1 panels")
+    with plt.rc_context(STYLE):
+        fig = plot_optimization(series, MATRICES)
+        args.output.mkdir(parents=True, exist_ok=False)
+        provenance = dict(bundle, series=series,
+            optimization_export=str(args.data.resolve()),
+            optimization_export_sha256=hashlib.sha256(args.data.read_bytes()).hexdigest())
+        (args.output/"plotted_data.json").write_text(json.dumps(provenance, indent=2)+"\n")
+        save(fig, args.output, "figure1_optimization_2x3")
+    print(f"Saved 2x3 Figure 1 to {args.output}")
+
+
+def longrun_mse_summary(values):
+    """Summarize the mean curve itself, including update zero in the minimum."""
+    return {**{f"mse_{t}": float(values[t]) for t in (100, 200, 500, 1000, 2000)},
+            "minimum_mse": float(np.min(values)), "minimum_update": int(np.argmin(values))}
+
+
+def even_odd_diagnostics(states, truth):
+    """Measure period-two behavior over the final 200 states, in s and amplitude units."""
+    tail = states[-200:]
+    one_step = np.sqrt(np.mean(np.diff(tail, axis=0)**2, axis=1))
+    two_step = np.sqrt(np.mean((tail[2:] - tail[:-2])**2, axis=1))
+    amplitudes = np.sqrt(tail)
+    # With a 2,000-update history these are updates 1801/1802, ..., 1999/2000.
+    gaps = np.sqrt(np.mean((amplitudes[1::2] - amplitudes[::2])**2, axis=1))
+    mse = np.mean((amplitudes - truth)**2, axis=1)
+    return dict(oscillating=bool(one_step.mean() > 1e-4 and two_step.max() < 1e-7),
+                mean_one_step_rms_s=float(one_step.mean()),
+                max_two_step_rms_s=float(two_step.max()),
+                mean_even_odd_rms_amplitude=float(gaps.mean()),
+                mean_absolute_even_odd_mse_gap=float(np.abs(mse[1::2] - mse[::2]).mean()))
+
+
+def plot_longrun_curves(series, metric):
+    """Log-update overview plus the complete original 0--100 window, without smoothing."""
+    fig, axes = plt.subplots(2, 3, figsize=(12.6, 6.5), layout="constrained")
+    for col, matrix in enumerate(MATRICES):
+        rows = [s for s in series if s["matrix"] == matrix]
+        for row in range(2):
+            ax = axes[row, col]
+            for s in rows:
+                x, y = np.asarray(s["x"]), np.asarray(s[metric])
+                if row == 0 and s["method"] == "alg2":
+                    ax.plot(x[1:], y[1:], color=COLORS["tall"], linewidth=.5, alpha=.25)
+                    for parity, label, style in ((0, "even", "-"), (1, "odd", ":")):
+                        indices = x[(x > 0) & (x % 2 == parity)]
+                        ax.plot(indices, y[indices], color=COLORS["tall"], linestyle=style,
+                                linewidth=1.4, label=f"Algorithm 2 ({label})")
+                else:
+                    chosen = (x > 0) if row == 0 else (x <= 100)
+                    alg2 = s["method"] == "alg2"
+                    ax.plot(x[chosen], y[chosen], color=COLORS["tall" if alg2 else "fat"],
+                            linestyle="-" if alg2 else "--", linewidth=1.5,
+                            label="Algorithm 2" if alg2 else "Ordinary PGD")
+            if row == 0:
+                ax.set_xscale("log")
+                ax.set_xlim(1, 2000)
+                ax.set_xticks([1, 10, 100, 500, 2000], ["1", "10", "100", "500", "2000"])
+                ax.axvline(100, color="0.4", linestyle="--", linewidth=.8)
+                ax.set_title(NAMES[matrix])
+            else:
+                ax.set_xlim(0, 100)
+                ax.set_title("First 100 updates", fontsize=10)
+            if metric == "amplitude_mse":
+                ax.set_yscale("log")
+            ax.set_xlabel("Update (log scale)" if row == 0 else "Update")
+            ax.spines[["top", "right"]].set_visible(False)
+            ax.legend(frameon=False, fontsize=8)
+            if col == 0:
+                ax.set_ylabel("Mean normalized amplitude MSE" if metric == "amplitude_mse"
+                              else "Mean negative log-likelihood")
+    fig.suptitle("Fat regime · 100 evaluation datasets × four initializations", fontsize=12)
+    return fig
+
+
+def plot_fat_longrun(args):
+    """Report the extended Figure 1 using the existing evaluation files and averaging."""
+    series, summaries, oscillations, oscillation_summary, sources = [], [], [], [], {}
+    for matrix in MATRICES:
+        run_id = f"{args.run_prefix}_{matrix}_optimization_longrun"
+        base = args.results / run_id / "evaluation" / "fat"
+        result = load_datasets(base, "evaluation")
+        settings, means = result["settings"], result["means"]
+        config = settings["configuration"]
+        verify_ensemble(config, "sors_dct_scaled_wor" if matrix == "sors" else matrix)
+        if (settings["datasets"] != 100 or config["evaluation"]["updates"] != 2000
+                or len(config["initializations"]) != 4 or config["evaluation"]["methods"] != ["alg2", "pgd"]):
+            raise ValueError(f"Expected 100 datasets, four starts, both methods and 2000 updates: {base}")
+        sources[matrix] = dict(path=str(base), settings=settings)
+        for method in ("alg2", "pgd"):
+            alpha = settings["selected_alpha"] if method == "pgd" else None
+            start_means = {start: means[method, alpha, start] for start in config["initializations"]}
+            mean = np.mean(list(start_means.values()), axis=0)
+            series.append(dict(matrix=matrix, method=method, selected_alpha=alpha,
+                               x=list(range(2001)), amplitude_mse=mean[:, 0].tolist(),
+                               loss=mean[:, 1].tolist()))
+            for start, values in {"all": mean, **start_means}.items():
+                summaries.append(dict(matrix=matrix, method=method, initialization=start,
+                                      **longrun_mse_summary(values[:, 0])))
+
+        for leaf in sorted(base.glob("dataset_*")):
+            saved = json.loads((leaf / "settings.json").read_text())
+            with (leaf / "trajectories.csv").open() as handle:
+                trajectories = [row for row in csv.DictReader(handle) if row["method"] == "alg2"]
+            with np.load(leaf / trajectories[0]["dataset_file"]) as data:
+                truth = data["x_star"]
+            for row in trajectories:
+                with np.load(leaf / row["trace_file"]) as trace:
+                    diagnostics = even_odd_diagnostics(trace["s"], truth)
+                oscillations.append(dict(matrix=matrix, dataset_index=saved["dataset_index"],
+                    repeat=saved["repeat_index"], initialization=row["initialization"], **diagnostics))
+        for start in ("all", *config["initializations"]):
+            rows = [r for r in oscillations if r["matrix"] == matrix
+                    and (start == "all" or r["initialization"] == start)]
+            cycling = [r for r in rows if r["oscillating"]]
+            gaps = [r["mean_even_odd_rms_amplitude"] for r in cycling]
+            oscillation_summary.append(dict(matrix=matrix, initialization=start,
+                trajectories=len(rows), oscillating=len(cycling), fraction=len(cycling)/len(rows),
+                datasets_with_oscillations=len({r["dataset_index"] for r in cycling}),
+                mean_amplitude_gap=float(np.mean(gaps)) if gaps else None,
+                median_amplitude_gap=float(np.median(gaps)) if gaps else None,
+                max_amplitude_gap=max(gaps) if gaps else None))
+        print(f"Read {matrix}: 100 datasets, 800 trajectories", flush=True)
+
+    notes = ["MSE = ||sqrt(s_t) - x_star||^2 / n, as in the original Figure 1; not divided by signal energy.",
+             "Loss = (1/L) sum_l [logdet(Sigma_l) + y_l.T inv(Sigma_l) y_l], without 1/2 or additive constants.",
+             "Curves average all 100 datasets and all four starts with equal weights; no trajectories are excluded.",
+             "Minimum means the minimum of each averaged MSE curve over updates 0--2000 (first index on ties).",
+             "Oscillation window: updates 1801--2000. Period-two criterion: mean one-step RMS(s) > 1e-4 and maximum two-step RMS(s) < 1e-7.",
+             "Amplitude gap is mean RMS(sqrt(s_even)-sqrt(s_odd)) across the 100 adjacent odd/even pairs; summary magnitudes use oscillating trajectories only.",
+             "Per-trajectory oscillation measurements include every Algorithm 2 run, even those outside the criterion.",
+             "Overview x-axis is logarithmic from 1 to 2000; the second row shows all updates 0--100 on a linear axis.",
+             "Original calibrated PGD stepsizes retained; no new calibration or early stopping."]
+    args.output.mkdir(parents=True, exist_ok=False)
+    write_export(dict(schema_version=1, sources=sources, series=series, notes=notes,
+                      mse_summary=summaries, oscillation_summary=oscillation_summary),
+                 args.output / "plotted_data.json")
+    for name, rows in (("mse_summary", summaries), ("oscillation_summary", oscillation_summary),
+                       ("oscillation_trajectories", oscillations)):
+        write_csv(args.output / f"{name}.csv", rows)
+    lines = notes + ["", "Mean MSE over all datasets and starts:",
+                    "design       method       t=100      t=200      t=500     t=1000     t=2000       min    at update"]
+    for row in summaries:
+        if row["initialization"] == "all":
+            values = " ".join(f"{row[f'mse_{t}']:10.6g}" for t in (100, 200, 500, 1000, 2000))
+            lines.append(f"{row['matrix']:12} {row['method']:5} {values} {row['minimum_mse']:10.6g} {row['minimum_update']:6}")
+    lines += ["", "Algorithm 2 oscillations (all starts; 400 trajectories per design):"]
+    for row in oscillation_summary:
+        if row["initialization"] == "all":
+            lines.append(f"{row['matrix']}: {row['oscillating']}/{row['trajectories']} ({row['fraction']:.1%}); "
+                         f"{row['datasets_with_oscillations']}/100 datasets; "
+                         f"mean/median/max amplitude gap among oscillating trajectories = "
+                         f"{row['mean_amplitude_gap']}, {row['median_amplitude_gap']}, {row['max_amplitude_gap']}")
+    (args.output / "summary.txt").write_text("\n".join(lines) + "\n")
+    with plt.rc_context(STYLE):
+        for metric in ("amplitude_mse", "loss"):
+            save(plot_longrun_curves(series, metric), args.output, f"fat_longrun_{metric}")
+    print(f"Saved extended Figure 1 plots and reports to {args.output}")
 
 
 def read_rademacher_zip(path):
@@ -250,12 +444,14 @@ def unique_series(rows, **filters):
     return checked_series(found[0])
 
 
-def plot_optimization(series, matrices):
-    fig, axes = plt.subplots(len(matrices), 2, figsize=(7.8, 2.9*len(matrices)),
+def plot_optimization(series, matrices, regime=None):
+    regimes = REGIMES if regime is None else (regime,)
+    fig, axes = plt.subplots(len(regimes), len(matrices),
+                             figsize=(3.9*len(matrices), 2.9*len(regimes)),
                              squeeze=False, sharey=True, layout="constrained")
-    for row, matrix in enumerate(matrices):
-        rows = select(series, "optimization", matrix)
-        for col, regime in enumerate(REGIMES):
+    for row, regime in enumerate(regimes):
+        for col, matrix in enumerate(matrices):
+            rows = select(series, "optimization", matrix)
             ax = axes[row, col]
             method = "alg1" if regime == "tall" else "alg2"
             for name, color, linestyle, label in (
@@ -264,13 +460,16 @@ def plot_optimization(series, matrices):
                 s = unique_series(rows, regime=regime, method=name)
                 ax.plot(s["x"], s["y"], color=color, linestyle=linestyle, linewidth=1.6, label=label)
             c = s["config"]
-            letter = string.ascii_lowercase[2*row+col]
+            letter = string.ascii_lowercase[len(matrices)*row+col]
             ax.set(title=f"({letter}) {NAMES[matrix]} · {regime.capitalize()}\n"
                          f"n={c['n']}, m={c['m']}", xlabel="Update", xlim=(s["x"][0], s["x"][-1]))
             style_axis(ax)
+            ax.grid(False, which="both")
             ax.legend(frameon=False)
             if col == 0:
                 ax.set_ylabel("Mean amplitude MSE")
+    if len(regimes) == 1:
+        fig.suptitle(f"{regime.capitalize()} regime · Optimization", fontsize=12)
     return fig
 
 
@@ -404,6 +603,24 @@ def main(argv=None):
     export.add_argument("--output", type=Path, default=Path("results/publication_data.json"))
     export.add_argument("--iterations", action="store_true", help="Also read saved statistical MSE histories")
     export.set_defaults(func=export_data)
+
+    optimization_export = commands.add_parser("export-optimization", help="Export Figure 1 only")
+    optimization_export.add_argument("--results", type=Path, default=Path("results/ginsburg"))
+    optimization_export.add_argument("--run-prefix", required=True,
+                                     help="Runs must be PREFIX_MATRIX_optimization")
+    optimization_export.add_argument("--output", type=Path, required=True)
+    optimization_export.set_defaults(func=export_optimization_data)
+
+    optimization_plot = commands.add_parser("plot-optimization", help="Render only the 2x3 Figure 1")
+    optimization_plot.add_argument("--data", type=Path, required=True)
+    optimization_plot.add_argument("--output", type=Path, required=True)
+    optimization_plot.set_defaults(func=plot_optimization_data)
+
+    longrun = commands.add_parser("plot-fat-longrun", help="Plot and report the 2000-update fat extension")
+    longrun.add_argument("--results", type=Path, default=Path("results/ginsburg"))
+    longrun.add_argument("--run-prefix", required=True)
+    longrun.add_argument("--output", type=Path, required=True)
+    longrun.set_defaults(func=plot_fat_longrun)
 
     plot = commands.add_parser("plot", help="Render publication figures from an exported JSON and Rademacher zip")
     plot.add_argument("--data", type=Path, required=True)
