@@ -48,12 +48,19 @@ def sample_sensing(n, m, L, rng, *, sensing_mode="varying", ensemble="gaussian")
     return A
 
 
-def sample_signal(x_min, x_max, n, k, rng):
-    """Return float64 x_star (n,) with k uniform-amplitude contiguous blocks.
+def sample_signal(x_min, x_max, n, k, rng, *, signal_model="continuous"):
+    """Return float64 x_star (n,) with k contiguous amplitude blocks.
 
     Assume integer 1 <= k <= n and finite bounds 0 < x_min <= x_max.
+    continuous draws uniform amplitudes; binary independently chooses the
+    upper amplitude with probability 0.2 (no constraint on the realized count).
     """
-    amplitudes = rng.uniform(x_min, x_max, size=k)
+    if signal_model == "continuous":
+        amplitudes = rng.uniform(x_min, x_max, size=k)
+    elif signal_model == "binary":
+        amplitudes = np.where(rng.random(k) < 0.2, x_max, x_min)
+    else:
+        raise ValueError("signal_model must be continuous or binary")
     x_star = np.empty(n, dtype=np.float64)
     # array_split gives the first n % k blocks one extra coordinate.
     for block, amplitude in zip(np.array_split(np.arange(n), k), amplitudes):
@@ -87,7 +94,8 @@ def generate_observations(
 
 
 def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0,
-                     *, sensing_mode="varying", ensemble="gaussian", return_latents=False):
+                     *, sensing_mode="varying", ensemble="gaussian", return_latents=False,
+                     signal_model="continuous"):
     """Return float64 x_star (n,), A (L,m,n), y (L,m) for one repeat.
 
     seed and repeat_index are nonnegative integers. Four separate streams
@@ -98,7 +106,7 @@ def generate_dataset(x_min, x_max, n, m, L, k, sigma_z2, seed, repeat_index=0,
     signal_rng, sensing_rng, speckle_rng, noise_rng = (
         np.random.default_rng(stream) for stream in streams
     )
-    x_star = sample_signal(x_min, x_max, n, k, signal_rng)
+    x_star = sample_signal(x_min, x_max, n, k, signal_rng, signal_model=signal_model)
     observations = generate_observations(
         x_star, m, L, sigma_z2, sensing_rng, speckle_rng, noise_rng,
         sensing_mode=sensing_mode, ensemble=ensemble, return_latents=return_latents,

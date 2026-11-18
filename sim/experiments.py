@@ -30,10 +30,12 @@ SUMMARY_FIELDS = IDENTIFIERS + [
 
 
 def make_initializations(config, repeat_index):
-    """Return four feasible float64 starts (n,), assuming valid block settings.
+    """Return the original four float64 starts (n,), assuming valid block settings.
 
     Child stream 4 is separate from data.py's signal/sensing/speckle/noise
     streams 0--3. Uniform nonconstant levels are sampled directly in s-space.
+    Binary experiments deliberately retain these starts, including the two
+    interior starts, to change only the signal model and update projections.
     """
     n, k = config["n"], config["k"]
     lower, upper = config["x_min"]**2, config["x_max"]**2
@@ -85,6 +87,7 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
             method=identifiers["method"], alpha=identifiers["alpha"],
             prepared_tall=prepared_tall,
             loss_grad=loss_grad,
+            signal_model=config.get("signal_model", "continuous"),
         )
         # Copy completed histories once; this also waits for CUDA work to finish.
         trace = {name: to_numpy(values) for name, values in trace.items()}
@@ -344,6 +347,7 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             repeat_index=repeat,
             sensing_mode=config.get("sensing_mode", "varying"),
             ensemble=config.get("ensemble", "gaussian"),
+            signal_model=config.get("signal_model", "continuous"),
         )
         starts = make_initializations(config, repeat)
         dataset_file = output / f"datasets/repeat_{repeat}.npz"

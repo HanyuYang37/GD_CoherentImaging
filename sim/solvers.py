@@ -3,12 +3,14 @@
 from sim.backend import xp as np
 
 from sim.likelihood import loss_and_grad, tall_loss_and_grad
-from sim.projections import project_euclidean, project_g
+from sim.projections import (project_euclidean, project_g,
+                             project_binary_euclidean, project_binary_g)
 
 
 def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None,
-            *, prepared_tall=None, loss_grad=None, stop_rtol=None, stop_patience=5):
-    """Run T updates from feasible s0 (n,) with fixed A (L,m,n), y (L,m).
+            *, prepared_tall=None, loss_grad=None, stop_rtol=None, stop_patience=5,
+            signal_model="continuous"):
+    """Run T updates from supplied s0 (n,) with fixed A (L,m,n), y (L,m).
 
     Assume valid model parameters and integer T >= 0. Baselines pgd and
     pgd_g require fixed alpha > 0; alg1 and alg2 ignore alpha.
@@ -20,11 +22,20 @@ def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None,
     A supplied loss_grad(s) overrides likelihood evaluation. With stop_rtol,
     stop after stop_patience consecutive relative amplitude changes below
     the tolerance; histories then contain only the recorded states.
+    signal_model selects the feasible class for both projection geometries
+    and the residual. Binary experiments retain the original starts at t=0;
+    all subsequent states are binary. No signal labels enter this function.
     """
     if method not in ("alg1", "alg2", "pgd", "pgd_g"):
         raise ValueError("method must be alg1, alg2, pgd, or pgd_g")
     if method in ("pgd", "pgd_g") and (alpha is None or not alpha > 0):
         raise ValueError("the baselines require a fixed positive alpha")
+    if signal_model == "continuous":
+        euclidean, g_projection = project_euclidean, project_g
+    elif signal_model == "binary":
+        euclidean, g_projection = project_binary_euclidean, project_binary_g
+    else:
+        raise ValueError("signal_model must be continuous or binary")
 
     s = np.array(s0, dtype=np.float64, copy=True)
     n = s.size
@@ -46,7 +57,7 @@ def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None,
         loss, gradient = evaluate(s)
         s_history[t] = s
         loss_history[t] = loss
-        reference = project_euclidean(s - gradient, k, x_min, x_max)
+        reference = euclidean(s - gradient, k, x_min, x_max)
         residual_history[t] = np.linalg.norm(s - reference) / np.sqrt(n)
         if stop_rtol is not None and t > 0:
             previous = np.sqrt(s_history[t - 1])
@@ -59,15 +70,15 @@ def run_pgd(s0, A, y, sigma_z2, k, x_min, x_max, T, method, alpha=None,
 
         if method == "alg1":
             diagonal_scale = (s + sigma_z2 / m)**2
-            s = project_euclidean(s - diagonal_scale * gradient, k, x_min, x_max)
+            s = euclidean(s - diagonal_scale * gradient, k, x_min, x_max)
         elif method == "alg2":
             eta = (s.sum() + sigma_z2)**2 / (m * (m + 1))
             corrected_gradient = gradient - gradient.sum() / (m + n + 1)
-            s = project_g(s - eta * corrected_gradient, k, x_min, x_max, m)
+            s = g_projection(s - eta * corrected_gradient, k, x_min, x_max, m)
         elif method == "pgd":
-            s = project_euclidean(s - alpha * gradient, k, x_min, x_max)
+            s = euclidean(s - alpha * gradient, k, x_min, x_max)
         else:  # pgd_g: change only the projection, using the supplied alpha.
-            s = project_g(s - alpha * gradient, k, x_min, x_max, m)
+            s = g_projection(s - alpha * gradient, k, x_min, x_max, m)
 
     return {"s": s_history[:t + 1], "loss": loss_history[:t + 1],
             "pg_residual": residual_history[:t + 1]}

@@ -26,7 +26,7 @@ if [[ $stage == plot ]]; then
     sbatch scripts/figure1_figures.sbatch "$prefix" "$plot_mode"
     exit
 fi
-config_dir="configs/$prefix"
+config_dir=${CONFIG_DIR:-configs/$prefix}
 
 if [[ $stage == calibration ]]; then
     mkdir -p "$config_dir"
@@ -121,7 +121,7 @@ if [[ $auto_evaluation == true ]]; then
     dependency=$(IFS=:; echo "${selection_jobs[*]}")
     # Resolve the selected alphas only after all three selection jobs succeed.
     # This short CPU job submits evaluation arrays; it does not run experiments.
-    export RUN_PREFIX="$prefix" CONCURRENCY="$concurrency"
+    export RUN_PREFIX="$prefix" CONCURRENCY="$concurrency" CONFIG_DIR="$config_dir"
     dispatch_job=$(sbatch --parsable --account=stats --job-name=fig1-evaluation-submit \
         --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=1G --time=00:10:00 \
         --dependency="afterok:$dependency" --chdir="$PWD" --export=ALL \

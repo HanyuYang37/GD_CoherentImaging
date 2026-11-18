@@ -228,3 +228,6 @@ __marimo__/
 
 # Keep local test files out of Git.
 /tests/
+
+# Local binary experiment notes.
+/docs/binary_block_figure1.md
