@@ -1,2 +1,0 @@
-# Normalize committed CSV line endings without rewriting saved local results.
-results/pilot/**/*.csv text eol=lf

@@ -219,9 +219,14 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Generated experiment outputs (existing tracked results remain tracked).
-/results/
-/figures/
+# Keep only the approved publication files from the data and figure trees.
+/results/*
+!/results/figure1.json
+!/results/figure2.json
+/figures/*
+!/figures/figure1.pdf
+!/figures/figure2.pdf
+/runs/
 
 # macOS folder metadata
 .DS_Store
@@ -229,5 +234,5 @@ __marimo__/
 # Keep local test files out of Git.
 /tests/
 
-# Local binary experiment notes.
-/docs/binary_block_figure1.md
+# Retired launchers and research code kept for local historical runs.
+/local_research/

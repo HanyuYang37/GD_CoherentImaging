@@ -2,9 +2,8 @@
 
 import argparse
 import csv
-from functools import partial
 from datetime import datetime, timezone
-import json
+from functools import partial
 import os
 from pathlib import Path
 from time import perf_counter
@@ -17,15 +16,20 @@ from sim.backend import GPU, xp, to_numpy
 from sim.solvers import run_pgd
 from sim.likelihood import prepare_tall_likelihood, prepare_tall_design, prefix_likelihoods, tall_loss_and_grad
 from sim.likelihood import prepare_projected_design, projected_prefix_likelihoods
-from threadpoolctl import threadpool_info, threadpool_limits
+from sim import results
+from sim.results import SWEEP_GRID_KEYS, statistical_grid, statistical_trace_name, statistical_updates
+from threadpoolctl import threadpool_limits
 
 
 BOUNDARY_ATOL = 1e-12  # Absolute tolerance in squared-amplitude coordinates.
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+PRODUCTION_ENSEMBLES = ("gaussian", "rademacher", "sors_dct_scaled_wor")
+PRODUCTION_PHASES = {"calibrate": "calibration", "evaluate": "evaluation", "sweep": "statistical"}
 IDENTIFIERS = ["trajectory", "phase", "repeat", "method", "initialization", "alpha"]
-METRICS = ["amplitude_mse", "loss", "pg_residual", "rms_change", "boundary_activity"]
+METRICS = list(results.METRICS)
 SUMMARY_FIELDS = IDENTIFIERS + [
     "requested_updates", "recorded_states", "status", "error", "solver_seconds",
-    "tail_loss_mean", "trace_file", "dataset_file",
+    "trace_file",
 ] + [f"final_{name}" for name in METRICS]
 
 
@@ -68,9 +72,8 @@ def trajectory_metrics(trace, x_star, lower, upper):
 
 
 def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
-                      iteration_writer, summary_writer, *, prepared_tall=None, loss_grad=None,
-                      prefix_trace=None):
-    """Run or extend one trajectory, save its states, and report failures.
+                      iteration_writer, summary_writer, *, prepared_tall=None, loss_grad=None):
+    """Run one trajectory, save its states, and report failures.
 
     A (L,m,n) and y (L,m) are reused unchanged. x_star (n,) is used only
     outside run_pgd. A failed solver call exposes no partial state history.
@@ -78,12 +81,9 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     error = ""
     start = perf_counter()
     try:
-        continued = len(prefix_trace["s"]) - 1 if prefix_trace is not None else 0
-        if prefix_trace is not None:
-            s0 = prefix_trace["s"][-1]
         trace = run_pgd(
             s0.copy(), A, y, sigma_z2=config["sigma_z2"], k=config["k"],
-            x_min=config["x_min"], x_max=config["x_max"], T=updates - continued,
+            x_min=config["x_min"], x_max=config["x_max"], T=updates,
             method=identifiers["method"], alpha=identifiers["alpha"],
             prepared_tall=prepared_tall,
             loss_grad=loss_grad,
@@ -91,10 +91,6 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
         )
         # Copy completed histories once; this also waits for CUDA work to finish.
         trace = {name: to_numpy(values) for name, values in trace.items()}
-        if prefix_trace is not None:
-            # Keep the saved boundary state/metrics exactly once, at their original index.
-            trace = {name: np.concatenate((prefix_trace[name], values[1:]), axis=0)
-                     for name, values in trace.items()}
     except (np.linalg.LinAlgError, FloatingPointError, ValueError, RuntimeError) as exc:
         # Retain numerical failures; do not retry or change the algorithm.
         trace = {"s": np.empty((0, config["n"])), "loss": np.empty(0),
@@ -115,8 +111,7 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     summary = {
         **identifiers, "requested_updates": updates, "recorded_states": len(trace["s"]),
         "status": status, "error": error, "solver_seconds": elapsed,
-        "tail_loss_mean": None, "trace_file": trace_file,  # Retain the historical CSV column.
-        "dataset_file": f"datasets/repeat_{identifiers['repeat']}.npz",
+        "trace_file": trace_file,
     }
     for name, values in metrics.items():
         summary[f"final_{name}"] = float(values[-1]) if len(values) else ""
@@ -125,61 +120,87 @@ def record_trajectory(config, output, identifiers, s0, A, y, x_star, updates,
     return summary
 
 
-def extension_traces(source, settings):
-    """Read compatible completed source traces; missing histories are replayed from seeds."""
-    if not source.exists():
-        return {}
-    saved = json.loads((source / "settings.json").read_text())
-    config = settings["configuration"]
-    old_config = saved["configuration"]
-    updates = old_config["evaluation"]["updates"]
-    extended = dict(old_config, evaluation=dict(old_config["evaluation"],
-                                               updates=config["evaluation"]["updates"]))
-    identity = ("phase", "dataset_index", "repeat_index", "selected_alpha", "calibration_run", "include_pgd_g")
-    if (extended != config or updates >= config["evaluation"]["updates"]
-            or saved["run_id"] != settings["extend_from"]
-            or any(saved[key] != settings[key] for key in identity)):
-        raise ValueError("Extension requires the original configuration, alpha and calibration reference")
-    if not all((source / name).is_file() for name in ("trajectories.csv", "iterations.csv")):
-        return {}
-    metrics = {}
-    with (source / "iterations.csv").open() as handle:
-        for row in csv.DictReader(handle):
-            metrics.setdefault(row["trajectory"], []).append(row)
-    traces = {}
-    with (source / "trajectories.csv").open() as handle:
-        for row in csv.DictReader(handle):
-            if None in row.values() or row["status"] != "completed":
-                continue
-            name = row["trajectory"]
-            path = source / row["trace_file"]
-            rows = metrics.get(name, [])
-            if (not path.is_file()
-                    or int(row["recorded_states"]) != updates + 1
-                    or [int(r["iteration"]) for r in rows] != list(range(updates + 1))):
-                continue
-            with np.load(path) as trace:
-                states = trace["s"]
-            if states.shape != (updates + 1, config["n"]):
-                raise ValueError(f"Invalid source state history: {path}")
-            traces[name] = dict(s=states, **{key: np.array([float(r[key]) for r in rows])
-                                           for key in ("loss", "pg_residual")})
-    return traces
+def resolve_common(config, regime, ensemble):
+    common = dict(config["common"])
+    regimes = common.pop("regimes")
+    ensembles = common.pop("ensembles")
+    if regime not in regimes:
+        raise ValueError(f"Unsupported regime: {regime}")
+    if ensemble not in ensembles:
+        raise ValueError(f"Unsupported ensemble: {ensemble}")
+    return dict(common, **regimes[regime], regime=regime, ensemble=ensemble)
 
 
-def load_config(path):
-    """Load statistical settings or expand calibration/evaluation ranges and alphas."""
+def resolve_optimization(config, regime, ensemble):
+    resolved = resolve_common(config, regime, ensemble)
+    lower, upper = config["pgd"]["bounds"][regime][ensemble]
+    updates = config["updates"]
+    return dict(
+        resolved, seed=config["seeds"][regime],
+        calibration=dict(config["calibration"], method="pgd", updates=updates,
+                         alpha_grid=dict(start=lower, stop=upper, count=config["pgd"]["candidates"])),
+        evaluation=dict(config["evaluation"], updates=updates, methods=[resolved["paper_method"], "pgd"]),
+    )
+
+
+def resolve_sweep(config, regime, axis, ensemble):
+    if axis not in config["sweeps"]:
+        raise ValueError(f"Unsupported sweep axis: {axis}")
+    sweep = config["sweeps"][axis]
+    resolved = resolve_common(config, regime, ensemble)
+    resolved["seed"] = sweep["seeds"][regime]
+    for key in ("repeat_start", "repeats", "max_updates", "stop_rtol", "stop_patience"):
+        resolved[key] = config[key]
+    del resolved[axis]
+
+    if axis == "sigma_z2":
+        grid = sweep["grid"]
+        variances = np.logspace(*grid["logspace"], dtype=np.float64)
+        for index, variance in grid["replace"].items():
+            variances[index] = variance
+        values = variances.tolist()
+    elif axis == "L":
+        samples = np.geomspace(*sweep["grid"]["geomspace"])
+        values = np.unique(np.rint(samples).astype(np.int64)).tolist()
+    elif axis == "k":
+        grid = sweep["grid"]
+        dimension = resolved[grid["divisors_of"]]
+        values = [value for value in range(grid["start"], dimension + 1) if dimension % value == 0]
+    else:
+        values = sweep["grids"][regime]
+        if regime == "fat":
+            resolved["measurement_update_schedule"] = sweep["fat_update_caps"]
+    resolved[SWEEP_GRID_KEYS[axis]] = values
+    return resolved
+
+
+def load_config(path, *, phase, regime, ensemble, axis=None):
+    """Resolve a production phase into the flat settings used by the runners."""
     config = yaml.safe_load(Path(path).read_text())
-    if any(key in config for key in ("looks", "measurements", "blocks", "noise_variances")):
+    if phase == "statistical":
+        config = resolve_sweep(config, regime, axis, ensemble)
+    elif phase in ("calibration", "evaluation"):
+        config = resolve_optimization(config, regime, ensemble)
+        results.calibration_criterion(config)
+    else:
+        raise ValueError(f"Unsupported experiment phase: {phase}")
+
+    if phase == "statistical":
         axis, values = statistical_grid(config)
         if (not values or values != sorted(set(values)) or not np.isfinite(values).all()
                 or values[0] <= 0 or (axis != "sigma_z2" and any(int(v) != v for v in values))):
             raise ValueError(f"{axis} grid must contain ascending distinct positive values; dimensions must be integers")
         if axis == "k" and values[-1] > config["n"]:
             raise ValueError("Block count k cannot exceed n")
+        schedule = config.get("measurement_update_schedule", [])
+        if schedule:
+            if (axis != "m" or any(len(row) != 2 for row in schedule)
+                    or any(not np.isfinite(v) or v <= 0 or int(v) != v
+                           for row in schedule for v in row)
+                    or [row[0] for row in schedule] != sorted({row[0] for row in schedule})):
+                raise ValueError("measurement_update_schedule requires ascending [min_m, updates] pairs")
         return config
-    for phase in ("calibration", "evaluation"):
-        stage = config[phase]
+    for stage in (config["calibration"], config["evaluation"]):
         stage["repeat_indices"] = list(range(stage["repeat_start"], stage["repeat_start"] + stage["datasets"]))
     if set(config["calibration"]["repeat_indices"]) & set(config["evaluation"]["repeat_indices"]):
         raise ValueError("Calibration and evaluation repeats overlap")
@@ -189,41 +210,13 @@ def load_config(path):
     return config
 
 
-def trajectory_pairs(config, phase, alpha=None, include_pgd_g=False):
-    if phase == "calibration":
-        if alpha is not None or include_pgd_g:
-            raise ValueError("Calibration uses ordinary PGD and the configured alpha grid")
-        return [("pgd", value) for value in config[phase]["alpha_candidates"]]
-    if alpha is None or not np.isfinite(alpha) or alpha <= 0:
-        raise ValueError("Evaluation requires an explicit finite positive alpha")
-    if include_pgd_g and config["regime"] != "fat":
-        raise ValueError("pgd_g is optional for fat evaluation only")
-    methods = config[phase]["methods"] + (["pgd_g"] if include_pgd_g else [])
-    return [(method, alpha if method in ("pgd", "pgd_g") else None) for method in methods]
-
-
-def phase_path(root, run_id, phase, regime):
-    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
-        raise ValueError("Use a simple run identifier, not a path")
-    return Path(root) / run_id / phase / regime
-
-
-def dataset_settings(config, run_id, phase, index, repeat, alpha, calibration_run, include_pgd_g):
-    """Describe seeds and the numerical process without obscuring the experiment loop."""
-    cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
-    children = np.random.SeedSequence([config["seed"], repeat]).spawn(5)
-    stream_names = ("signal", "sensing", "speckle", "noise", "initialization")
+def dataset_settings(config, run_id, phase, index, repeat, alpha):
     return dict(
+        checkpoint_format=results.CHECKPOINT_FORMAT,
         configuration=config, run_id=run_id, phase=phase, dataset_index=index, repeat_index=repeat,
-        selected_alpha=alpha, calibration_run=calibration_run, include_pgd_g=include_pgd_g,
+        selected_alpha=alpha, calibration_run=run_id if phase == "evaluation" else None,
         seed_entropy=[config["seed"], repeat],
-        stream_seeds={name: dict(spawn_key=list(child.spawn_key), state_uint32=child.generate_state(4).tolist())
-                      for name, child in zip(stream_names, children)},
-        runtime=dict(pid=os.getpid(), requested_cpus=cpus, device="gpu" if GPU else "cpu",
-                     affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
-                     loaded_thread_pools=threadpool_info(), active_threads=None,
-                     note="Pool sizes are configured limits; active threads are not measured.",
-                     slurm={key: value for key, value in os.environ.items() if key.startswith("SLURM_")}),
+        device="gpu" if GPU else "cpu",
         started_at_utc=datetime.now(timezone.utc).isoformat(),
     )
 
@@ -276,54 +269,37 @@ def resume_trajectories(output, expected, updates):
     return set(completed)
 
 
-def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_run=None,
-                include_pgd_g=False, resume=False, extend_from=None):
+def run_dataset(config, root, run_id, phase, index, *, alpha=None, resume=False):
     """Generate one dataset, prepare once, and record its unfinished trajectories."""
-    if extend_from and (phase != "evaluation" or config["regime"] != "fat" or extend_from == run_id):
-        raise ValueError("Extension requires fat evaluation and a separate destination run")
     if phase == "statistical":
         output = run_statistical_dataset(config, root, run_id, index, resume=resume)
-        return json.loads((output / "outcome.json").read_text())
-    # Identify the dataset and the manually specified workload before creating output.
-    pairs = trajectory_pairs(config, phase, alpha, include_pgd_g)
+        return results.read_json(output / "outcome.json")
+    if phase == "evaluation" and alpha not in config["calibration"]["alpha_candidates"]:
+        raise ValueError("Evaluation requires a selected PGD candidate")
     repeats = config[phase]["repeat_indices"]
     if not 0 <= index < len(repeats):
         raise ValueError("Dataset index outside the configured phase")
     repeat = repeats[index]
-    if phase == "evaluation":
-        if not calibration_run:
-            raise ValueError("Evaluation requires --calibration-run")
-    output = phase_path(root, run_id, phase, config["regime"]) / f"dataset_{index:03d}"
-    settings = dataset_settings(
-        config, run_id=run_id, phase=phase, index=index, repeat=repeat,
-        alpha=alpha, calibration_run=calibration_run, include_pgd_g=include_pgd_g,
-    )
-    prefixes = {}
-    if extend_from:
-        settings["extend_from"] = extend_from
-        source = phase_path(root, extend_from, phase, config["regime"]) / output.name
-        prefixes = extension_traces(source, settings)
-    expected = {f"{phase}_r{repeat}_{i}_{method}_{start}"
-                for i, (method, _) in enumerate(pairs) for start in config["initializations"]}
+    output = results.profile_directory(root, run_id, config) / phase / f"dataset_{index:03d}"
+    settings = dataset_settings(config, run_id, phase, index, repeat, alpha)
+    trajectories = results.trajectory_records(config, phase, repeat, alpha)
+    expected = set(trajectories)
     resuming = resume and output.exists()
     if resuming:
-        saved = json.loads((output / "settings.json").read_text())
+        saved = results.read_checkpoint_settings(output / "settings.json")
         identity = ("configuration", "run_id", "phase", "dataset_index", "repeat_index",
-                    "selected_alpha", "calibration_run", "include_pgd_g")
-        if (any(saved[key] != settings[key] for key in identity)
-                or saved.get("extend_from") != extend_from):
-            raise ValueError("Resume requires the original configuration, alpha and calibration reference")
+                    "selected_alpha", "calibration_run")
+        results.check_identity(saved, {key: settings[key] for key in identity}, output)
         completed = resume_trajectories(output, expected, config[phase]["updates"])
         print(f"{config['regime']} resume: keeping {len(completed)}/{len(expected)} trajectories", flush=True)
     else:
         output.mkdir(parents=True, exist_ok=False)
-        (output / "datasets").mkdir()
         (output / "trajectories").mkdir()
-        (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        results.write_json(output / "settings.json", settings)
         completed = set()
     outcome = dict(status="running", completed=len(completed), expected=len(expected))
     if resuming:
-        outcome["resume"] = {"started_at_utc": settings["started_at_utc"], "runtime": settings["runtime"]}
+        outcome["resume"] = {"started_at_utc": settings["started_at_utc"], "device": settings["device"]}
 
     def checkpoint():
         write_outcome(output, **outcome)
@@ -350,10 +326,6 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             signal_model=config.get("signal_model", "continuous"),
         )
         starts = make_initializations(config, repeat)
-        dataset_file = output / f"datasets/repeat_{repeat}.npz"
-        if not dataset_file.exists():
-            np.savez_compressed(dataset_file, x_star=truth,
-                                initializations=np.stack([starts[initialization] for initialization in config["initializations"]]))
 
         # Transfer once per dataset, reusing device arrays across trajectories.
         A, y = xp.asarray(A), xp.asarray(y)
@@ -381,28 +353,19 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
             if not resuming:
                 iteration_writer.writeheader()
                 summary_writer.writeheader()
-            for pair_index, (method, method_alpha) in enumerate(pairs):
-                for initialization in config["initializations"]:
-                    identifiers = dict(trajectory=f"{phase}_r{repeat}_{pair_index}_{method}_{initialization}", phase=phase,
-                                       repeat=repeat, method=method, initialization=initialization, alpha=method_alpha)
-                    if identifiers["trajectory"] in completed:
-                        continue
-                    summary = record_trajectory(
-                        config, output, identifiers, starts[initialization], A, y, truth,
-                        config[phase]["updates"], iteration_writer, summary_writer,
-                        prepared_tall=prepared,
-                        loss_grad=evaluate,
-                        prefix_trace=prefixes.get(identifiers["trajectory"]),
-                    )
-                    if extend_from:
-                        prefix = prefixes.get(identifiers["trajectory"])
-                        continued = len(prefix["s"]) - 1 if prefix is not None else 0
-                        print(f"  continued from update {continued} of {extend_from}", flush=True)
-                    iterations.flush()
-                    summaries.flush()
-                    if summary["status"] == "completed":
-                        outcome["completed"] += 1
-                    checkpoint()
+            for name, identifiers in trajectories.items():
+                if name in completed:
+                    continue
+                summary = record_trajectory(
+                    config, output, identifiers, starts[identifiers["initialization"]], A, y, truth,
+                    config[phase]["updates"], iteration_writer, summary_writer,
+                    prepared_tall=prepared, loss_grad=evaluate,
+                )
+                iterations.flush()
+                summaries.flush()
+                if summary["status"] == "completed":
+                    outcome["completed"] += 1
+                checkpoint()
     except Exception as exc:
         outcome.update(status="failed", error=f"{type(exc).__name__}: {exc}")
         checkpoint()
@@ -410,22 +373,6 @@ def run_dataset(config, root, run_id, phase, index, *, alpha=None, calibration_r
     outcome["status"] = "completed" if outcome["completed"] == outcome["expected"] else "failed"
     checkpoint()
     return outcome
-
-
-def statistical_config(config):
-    """Repeat count may grow from the pilot to the full run without changing data."""
-    return {key: value for key, value in config.items() if key != "repeats"}
-
-
-def statistical_grid(config):
-    for axis, key in (("sigma_z2", "noise_variances"), ("k", "blocks"), ("m", "measurements"), ("L", "looks")):
-        if key in config:
-            return axis, config[key]
-
-
-def statistical_trace_name(axis, value, start):
-    point = f"{float(value):.17g}" if axis == "sigma_z2" else f"{int(value):04d}"
-    return f"{axis}_{point}_{start}.npz"
 
 
 def statistical_points(config, A, y):
@@ -511,10 +458,6 @@ def complexity_points(config, A, latents, repeat):
         yield k, point, truth, A, y, observation_likelihood(point, A, y, design)
 
 
-def statistical_directory(config, root, run_id):
-    return phase_path(root, run_id, "statistical", config["regime"]) / config["sensing_mode"]
-
-
 def save_npz(path, **arrays):
     """Publish a complete NPZ only after the write finishes."""
     temporary = path.with_suffix(".npz.tmp")
@@ -574,10 +517,8 @@ def summarize_trace(path, repeat, value, initialization, axis="L"):
 
 
 def write_outcome(output, status, completed, expected, **details):
-    temporary = output / "outcome.json.tmp"
-    temporary.write_text(json.dumps(dict(status=status, completed=completed,
-                                         expected=expected, **details), indent=2) + "\n")
-    temporary.replace(output / "outcome.json")
+    results.write_json(output / "outcome.json",
+                       dict(status=status, completed=completed, expected=expected, **details))
 
 
 def run_statistical_dataset(config, root, run_id, index, *, resume=False):
@@ -585,19 +526,17 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
     if not 0 <= index < config["repeats"]:
         raise ValueError("Repeat index outside the requested repeat count")
     repeat = config["repeat_start"] + index
-    output = statistical_directory(config, root, run_id) / f"repeat_{repeat:03d}"
-    identity = dict(configuration=statistical_config(config), repeat=repeat, run_id=run_id)
+    output = results.profile_directory(root, run_id, config) / f"repeat_{repeat:03d}"
+    identity = dict(configuration=config, repeat=repeat, run_id=run_id)
     if resume and output.exists():
-        saved = json.loads((output / "settings.json").read_text())
-        if any(saved[key] != value for key, value in identity.items()):
-            raise ValueError("Resume requires the original experiment settings")
+        saved = results.read_checkpoint_settings(output / "settings.json")
+        results.check_identity(saved, identity, output)
     else:
         output.mkdir(parents=True, exist_ok=False)
         (output / "trajectories").mkdir()
-        settings = dict(identity, device="gpu" if GPU else "cpu",
-                        seed_entropy=[config["seed"], repeat],
-                        slurm={key: value for key, value in os.environ.items() if key.startswith("SLURM_")})
-        (output / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        settings = dict(identity, checkpoint_format=results.CHECKPOINT_FORMAT,
+                        device="gpu" if GPU else "cpu", seed_entropy=[config["seed"], repeat])
+        results.write_json(output / "settings.json", settings)
 
     axis, values = statistical_grid(config)
     paths = {(value, name): output / "trajectories" / statistical_trace_name(axis, value, name)
@@ -633,11 +572,9 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
                       for value, sensing, observations, evaluate in statistical_points(config, A, y))
         del dataset
         for value, point, point_truth, sensing, observations, evaluate in points:
+            if axis == "m":
+                point = dict(point, max_updates=statistical_updates(config, value))
             starts = make_initializations(point, repeat)
-            dataset_file = output / (f"dataset_k_{value:04d}.npz" if axis == "k" else "dataset.npz")
-            if not dataset_file.exists():
-                save_npz(dataset_file, x_star=point_truth,
-                         initializations=np.stack([starts[name] for name in config["initializations"]]))
             starts = {name: xp.asarray(start) for name, start in starts.items()}
             for name in config["initializations"]:
                 path = paths[value, name]
@@ -658,61 +595,88 @@ def run_statistical_dataset(config, root, run_id, index, *, resume=False):
     write_outcome(output, "completed", completed, len(paths))
     return output
 
-def main():
+
+def production_config(phase, ensemble, regime, axis=None):
+    filename = "sweeps.yaml" if phase == "statistical" else "optimization.yaml"
+    return load_config(CONFIG_DIR / filename, phase=phase, ensemble=ensemble, regime=regime, axis=axis)
+
+
+def export_run(args):
+    if args.figure == 1:
+        phase, axes = "evaluation", (None,)
+        load_series = results.optimization_series
+    else:
+        phase, axes = "statistical", SWEEP_GRID_KEYS
+        load_series = results.sweep_series
+    series = []
+    for ensemble in PRODUCTION_ENSEMBLES:
+        matrix = "sors" if ensemble == "sors_dct_scaled_wor" else ensemble
+        for regime in ("tall", "fat"):
+            for axis in axes:
+                config = production_config(phase, ensemble, regime, axis)
+                profile = results.profile_directory(args.output, args.run_id, config)
+                series.extend(load_series(profile, config, args.run_id, matrix))
+    directory = results.run_directory(args.output, args.run_id)
+    results.export_series(directory / f"figure{args.figure}_data.json", series)
+    if args.plot:
+        from sim import publication_figures as figures
+
+        with figures.plt.rc_context(figures.STYLE):
+            if args.figure == 1:
+                figure = figures.plot_optimization(series, figures.MATRICES)
+            else:
+                figure = figures.plot_design_sweeps(series)
+            figures.save(figure, directory, f"figure{args.figure}_reproduced")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", type=Path)
-    parser.add_argument("--output", type=Path, default=Path("results/ginsburg"))
-    parser.add_argument("--phase", choices=("calibration", "evaluation", "statistical"), required=True)
-    parser.add_argument("--dataset-index", type=int, required=True)
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--repeats", type=int, help="Statistical repeat count; use 100 after the pilot")
-    parser.add_argument("--sensing-mode", choices=("fixed", "varying"))
-    parser.add_argument("--ensemble", choices=("gaussian", "rademacher", *SORS_ENSEMBLES),
-                        help="Rademacher uses iid unscaled +/-1 entries. DCT *_wor samples without replacement from order max(m,n); scaled variants preserve E[A.T A]=m I")
-    parser.add_argument("--alpha", type=float)
-    parser.add_argument("--alpha-grid", type=float, nargs=3, metavar=("START", "STOP", "COUNT"),
-                        help="Override the logarithmic PGD calibration grid for optimization runs")
-    parser.add_argument("--calibration-run")
-    parser.add_argument("--updates", type=int, help="Override the evaluation update count")
-    parser.add_argument("--extend-from", help="Reuse fat evaluation histories from this run in a new run")
-    parser.add_argument("--methods", nargs="+", choices=("alg1", "alg2", "pgd"),
-                        help="Evaluate only the selected methods from the configuration")
-    parser.add_argument("--include-pgd-g", action="store_true")
-    parser.add_argument("--resume", action="store_true", help="Continue an existing dataset, keeping completed trajectories")
-    args = parser.parse_args()
-    config = load_config(args.config)
-    if args.updates is not None:
-        if args.phase != "evaluation" or args.updates <= 0:
-            parser.error("--updates requires evaluation and a positive update count")
-        config["evaluation"]["updates"] = args.updates
-    if args.methods is not None:
-        if (args.phase != "evaluation" or len(set(args.methods)) != len(args.methods)
-                or not set(args.methods) <= set(config["evaluation"]["methods"])):
-            parser.error("--methods requires evaluation and distinct configured methods")
-        config["evaluation"]["methods"] = args.methods
-    if args.repeats is not None:
-        config["repeats"] = args.repeats
-    if args.sensing_mode is not None:
-        config["sensing_mode"] = args.sensing_mode
-    if args.ensemble is not None:
-        config["ensemble"] = args.ensemble
-    if args.alpha_grid is not None:
-        if args.phase == "statistical":
-            parser.error("--alpha-grid applies only to calibration/evaluation")
-        start, stop, count = args.alpha_grid
-        if (not np.isfinite(args.alpha_grid).all() or not 0 < start < stop
-                or count < 2 or not count.is_integer()):
-            parser.error("--alpha-grid requires finite 0 < START < STOP and integer COUNT >= 2")
-        config["calibration"]["alpha_grid"] = dict(start=start, stop=stop, count=int(count))
-        config["calibration"]["alpha_candidates"] = np.geomspace(start, stop, int(count)).tolist()
-    cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
-    with threadpool_limits(limits=cpus):
-        outcome = run_dataset(config, args.output, args.run_id, args.phase, args.dataset_index,
-                              alpha=args.alpha, calibration_run=args.calibration_run,
-                              include_pgd_g=args.include_pgd_g, resume=args.resume,
-                              extend_from=args.extend_from)
-    if outcome["status"] != "completed":
-        raise SystemExit("Dataset incomplete; completed trajectories retained")
+    commands = parser.add_subparsers(dest="command", required=True)
+    descriptions = {
+        "calibrate": "Run one PGD calibration dataset",
+        "select-alpha": "Select PGD alpha from a completed calibration profile",
+        "evaluate": "Run one independent optimization evaluation dataset",
+        "sweep": "Run one paired statistical repeat",
+        "export": "Export all completed profiles for a figure",
+    }
+    for command, description in descriptions.items():
+        profile = commands.add_parser(command, help=description)
+        profile.add_argument("--run-id", required=True)
+        profile.add_argument("--output", type=Path, default=Path("runs"))
+        if command == "export":
+            profile.add_argument("--figure", type=int, choices=(1, 2), required=True)
+            profile.add_argument("--plot", action="store_true", help="Render a complete figure under the run directory")
+            continue
+        profile.set_defaults(axis=None)
+        profile.add_argument("--ensemble", choices=PRODUCTION_ENSEMBLES, required=True)
+        profile.add_argument("--regime", choices=("tall", "fat"), required=True)
+        if command in PRODUCTION_PHASES:
+            profile.add_argument("--dataset-index", type=int, required=True)
+            profile.add_argument("--resume", action="store_true")
+        if command == "sweep":
+            profile.add_argument("--axis", choices=SWEEP_GRID_KEYS, required=True)
+
+    args = parser.parse_args(argv)
+    try:
+        results.check_run_format(args.output, args.run_id)
+        if args.command == "export":
+            export_run(args)
+            return
+        phase = PRODUCTION_PHASES.get(args.command, "calibration")
+        config = production_config(phase, args.ensemble, args.regime, args.axis)
+        profile = results.profile_directory(args.output, args.run_id, config)
+        if args.command == "select-alpha":
+            results.save_alpha_selection(profile, config, args.run_id)
+            return
+        alpha = results.selected_alpha(profile, config, args.run_id) if phase == "evaluation" else None
+        cpus = int(os.environ["SLURM_CPUS_PER_TASK"]) if "SLURM_CPUS_PER_TASK" in os.environ else None
+        with threadpool_limits(limits=cpus):
+            outcome = run_dataset(config, args.output, args.run_id, phase, args.dataset_index,
+                                  alpha=alpha, resume=args.resume)
+        if outcome["status"] != "completed":
+            raise SystemExit("Dataset incomplete; completed trajectories retained")
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,40 @@
+common:
+  n: 480
+  k: 24
+  L: 32
+  sigma_z2: 16
+  x_min: 0.5
+  x_max: 1.5
+  dtype: float64
+  signal_model: continuous
+  sensing_mode: varying
+  ensembles: [gaussian, rademacher, sors_dct_scaled_wor]
+  initializations: [lower, upper, midpoint, nonconstant]
+  nonconstant_initialization:
+    distribution: uniform_squared_level_per_block
+    child_stream_index: 4
+  regimes:
+    tall: {m: 1920, paper_method: alg1}
+    fat: {m: 120, paper_method: alg2}
+
+seeds: {tall: 2026102801, fat: 2026102802}
+updates: 100
+calibration:
+  repeat_start: 0
+  datasets: 10
+  criterion: final_mse
+evaluation:
+  repeat_start: 100
+  datasets: 100
+
+pgd:
+  candidates: 20
+  bounds:
+    tall:
+      gaussian: [0.0625, 4.0]
+      rademacher: [0.0625, 4.0]
+      sors_dct_scaled_wor: [0.01, 0.5]
+    fat:
+      gaussian: [0.5, 32.0]
+      rademacher: [0.03125, 2.0]
+      sors_dct_scaled_wor: [0.01, 2.0]
